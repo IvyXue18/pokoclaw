@@ -106,7 +106,6 @@
       "im:chat.moderation:read",
       "im:chat.tabs:read",
       "im:chat.tabs:write_only",
-      "im:chat.top_notice:write_only",
       "im:chat.widgets:read",
       "im:chat.widgets:write_only",
       "im:chat:create",
@@ -152,6 +151,8 @@
 }
 ```
 
+SubAgent 群创建使用机器人/应用的 tenant token。请把创建群聊和成员管理相关权限保留在 `tenant` scopes 中；只把 `im:chat.members:write_only` 放在 `user` scopes 里，不足以让 Pokoclaw 把用户加入 SubAgent 群。
+
 如果平台 UI 或权限名称发生了变化，请仔细适配，而不是假定旧列表是完全准确的。
 
 ### 3C-6. 启用机器人能力
@@ -174,7 +175,9 @@
 在 **事件与回调** 的 **回调配置** 页签中：
 
 1. 选择 **使用长连接接收回调**。
-2. 添加 `card.action.trigger`（卡片回传交互）。
+2. 点击 **添加回调**。
+3. 选择 **卡片** 类别。
+4. 启用 **卡片回传交互**，对应 Pokoclaw 使用的 `card.action.trigger` 回调。
 
 `card.action.trigger` 是必需项。缺少它时，用户点击卡片按钮通常会看到“请稍后重试 / code: 200340”，但后台不会真正执行对应动作。
 

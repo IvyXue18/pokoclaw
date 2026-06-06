@@ -3,7 +3,12 @@ import path from "node:path";
 export type FsPermissionKind = "fs.read" | "fs.write";
 export type DbPermissionKind = "db.read" | "db.write";
 export type BashPermissionKind = "bash.full_access";
-export type PermissionKind = FsPermissionKind | DbPermissionKind | BashPermissionKind;
+export type McpPermissionKind = "mcp.tool";
+export type PermissionKind =
+  | FsPermissionKind
+  | DbPermissionKind
+  | BashPermissionKind
+  | McpPermissionKind;
 
 export interface FsPermissionScope {
   kind: FsPermissionKind;
@@ -20,7 +25,19 @@ export interface BashFullAccessScope {
   prefix: string[];
 }
 
-export type PermissionScope = FsPermissionScope | DbPermissionScope | BashFullAccessScope;
+export interface McpToolPermissionScope {
+  kind: McpPermissionKind;
+  server: string;
+  tool: string;
+  serverFingerprint: string;
+  catalogVersion: string;
+}
+
+export type PermissionScope =
+  | FsPermissionScope
+  | DbPermissionScope
+  | BashFullAccessScope
+  | McpToolPermissionScope;
 
 export interface PermissionRequest {
   scopes: PermissionScope[];
@@ -28,6 +45,53 @@ export interface PermissionRequest {
 
 const GLOB_CHARS = /[*?[\]]/;
 const SUBTREE_SUFFIX = "/**";
+const SUBTREE_MARKER = "**";
+
+function isPathSeparator(value: string | undefined): boolean {
+  return value === "/" || value === "\\";
+}
+
+function isAbsoluteFsPath(value: string): boolean {
+  return path.isAbsolute(value) || path.win32.isAbsolute(value);
+}
+
+function isFsRootPath(value: string): boolean {
+  const nativeNormalized = path.normalize(value);
+  if (path.isAbsolute(value) && nativeNormalized === path.parse(nativeNormalized).root) {
+    return true;
+  }
+
+  const win32Normalized = path.win32.normalize(value);
+  return path.win32.isAbsolute(value) && win32Normalized === path.win32.parse(win32Normalized).root;
+}
+
+function stripTrailingFsSeparatorsPreservingRoot(value: string): string {
+  let normalized = value;
+  while (normalized.length > 1 && isPathSeparator(normalized.at(-1)) && !isFsRootPath(normalized)) {
+    normalized = normalized.slice(0, -1);
+  }
+  return normalized;
+}
+
+function getFsSubtreeBase(value: string): string | null {
+  if (!value.endsWith(SUBTREE_MARKER)) {
+    return null;
+  }
+
+  const separator = value.at(-SUBTREE_MARKER.length - 1);
+  if (!isPathSeparator(separator)) {
+    return null;
+  }
+
+  return stripTrailingFsSeparatorsPreservingRoot(value.slice(0, -SUBTREE_MARKER.length));
+}
+
+export function appendFsSubtreeSuffix(targetPath: string): string {
+  const normalizedTargetPath = stripTrailingFsSeparatorsPreservingRoot(
+    getFsSubtreeBase(targetPath) ?? targetPath,
+  );
+  return `${normalizedTargetPath}${SUBTREE_SUFFIX}`;
+}
 
 function assertObject(value: unknown, context: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -47,15 +111,14 @@ function assertString(value: unknown, context: string): string {
 
 function validateFsScopePath(value: unknown, context: string): string {
   const candidatePath = assertString(value, context);
-  if (!path.isAbsolute(candidatePath)) {
+  const subtreeBasePath = getFsSubtreeBase(candidatePath);
+  const pathWithoutSubtreeSuffix = subtreeBasePath ?? candidatePath;
+
+  if (!isAbsoluteFsPath(pathWithoutSubtreeSuffix)) {
     throw new Error(`${context} must be an absolute path`);
   }
 
-  const pathWithoutSubtreeSuffix = candidatePath.endsWith(SUBTREE_SUFFIX)
-    ? candidatePath.slice(0, -SUBTREE_SUFFIX.length)
-    : candidatePath;
-
-  if (pathWithoutSubtreeSuffix.length === 0) {
+  if (subtreeBasePath != null && isFsRootPath(pathWithoutSubtreeSuffix)) {
     throw new Error(`${context} must not target the filesystem root subtree`);
   }
 
@@ -65,7 +128,7 @@ function validateFsScopePath(value: unknown, context: string): string {
     );
   }
 
-  return candidatePath;
+  return subtreeBasePath == null ? candidatePath : appendFsSubtreeSuffix(subtreeBasePath);
 }
 
 function parseFsScope(input: Record<string, unknown>, kind: FsPermissionKind): FsPermissionScope {
@@ -107,6 +170,16 @@ function parseBashScope(input: Record<string, unknown>): BashFullAccessScope {
   };
 }
 
+function parseMcpToolScope(input: Record<string, unknown>): McpToolPermissionScope {
+  return {
+    kind: "mcp.tool",
+    server: assertString(input.server, "mcp.tool server"),
+    tool: assertString(input.tool, "mcp.tool tool"),
+    serverFingerprint: assertString(input.serverFingerprint, "mcp.tool serverFingerprint"),
+    catalogVersion: assertString(input.catalogVersion, "mcp.tool catalogVersion"),
+  };
+}
+
 export function parsePermissionScope(input: unknown): PermissionScope {
   const scope = assertObject(input, "permission scope");
   const kind = assertString(scope.kind, "permission scope kind") as PermissionKind;
@@ -120,6 +193,8 @@ export function parsePermissionScope(input: unknown): PermissionScope {
       return parseDbScope(scope, kind);
     case "bash.full_access":
       return parseBashScope(scope);
+    case "mcp.tool":
+      return parseMcpToolScope(scope);
     default:
       throw new Error(`Unsupported permission scope kind: ${kind}`);
   }
@@ -174,7 +249,7 @@ export function serializePermissionRequest(request: PermissionRequest): string {
 }
 
 export function isFsSubtreeScopePath(scopePath: string): boolean {
-  return scopePath.endsWith(SUBTREE_SUFFIX);
+  return getFsSubtreeBase(scopePath) != null;
 }
 
 export function describePermissionScope(scope: PermissionScope): string {
@@ -189,6 +264,8 @@ export function describePermissionScope(scope: PermissionScope): string {
       return "Write system database";
     case "bash.full_access":
       return `Run bash commands with full access for prefix: ${scope.prefix.join(" ")}`;
+    case "mcp.tool":
+      return formatMcpToolDisplayName(scope.server, scope.tool);
   }
 }
 
@@ -201,4 +278,28 @@ export function describePermissionRequest(
   options?: { separator?: string },
 ): string {
   return describePermissionRequestLines(request).join(options?.separator ?? "; ");
+}
+
+export function formatMcpToolDisplayName(serverName: string, toolName: string): string {
+  return `MCP · ${humanizeNameFragment(serverName)} · ${humanizeNameFragment(toolName)}`;
+}
+
+function humanizeNameFragment(value: string): string {
+  const normalized = value.replace(/[_-]+/g, " ").trim();
+  if (normalized.length === 0) {
+    return value;
+  }
+
+  return normalized
+    .split(/\s+/)
+    .map((part, index) => (index === 0 ? capitalizeAscii(part) : part))
+    .join(" ");
+}
+
+function capitalizeAscii(value: string): string {
+  if (value.length === 0) {
+    return value;
+  }
+
+  return `${value[0]?.toUpperCase() ?? ""}${value.slice(1)}`;
 }

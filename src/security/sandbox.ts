@@ -1,3 +1,4 @@
+import { type ChildProcess, spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -8,7 +9,11 @@ import {
   type SandboxPermissionIssue,
   type SandboxRuntimeConfig,
 } from "@danielwpz/sandbox-runtime";
-
+import {
+  detectRuntimeShellInfo,
+  getDefaultBashExecutable,
+  type RuntimeShellInfo,
+} from "@/src/runtime/shell-info.js";
 import {
   checkFilesystemPermission,
   expandExactDirectoryReadChildren,
@@ -42,7 +47,10 @@ export interface ExecuteSandboxedBashInput {
   timeoutMs: number;
 }
 
-export interface ExecuteFullAccessSandboxedBashInput extends ExecuteSandboxedBashInput {}
+export interface ExecuteUnsandboxedBashInput extends ExecuteSandboxedBashInput {
+  platform?: NodeJS.Platform;
+  shellInfo?: RuntimeShellInfo;
+}
 
 export interface SandboxedBashResult extends SandboxExecResult {
   command: string;
@@ -51,7 +59,15 @@ export interface SandboxedBashResult extends SandboxExecResult {
 }
 
 const logger = createSubsystemLogger("security/sandbox");
-const DEFAULT_BASH_BINARY = process.platform === "win32" ? "bash" : "/bin/bash";
+const DEFAULT_BASH_BINARY = getDefaultBashExecutable();
+const POWERSHELL_UTF8_OUTPUT_PREFIX = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;\n";
+const POWERSHELL_EXIT_CODE_RELAY_SUFFIX = [
+  "$global:__pokoclaw_success = $?",
+  "$global:__pokoclaw_last_exit_code = $global:LASTEXITCODE",
+  "if ($global:__pokoclaw_last_exit_code -is [int] -and $global:__pokoclaw_last_exit_code -ne 0) { exit $global:__pokoclaw_last_exit_code }",
+  "if (-not $global:__pokoclaw_success) { exit 1 }",
+  "exit 0",
+].join("\n");
 const BLOCKED_ENV_VAR_NAMES = new Set<string>([
   "ANTHROPIC_API_KEY",
   "OPENAI_API_KEY",
@@ -124,39 +140,6 @@ export function buildSandboxConfigForAgent(
   };
 }
 
-export function buildFullAccessSandboxConfigForAgent(
-  input: BuildSandboxConfigForAgentInput,
-): SandboxRuntimeConfig {
-  const systemPolicy = input.systemPolicy ?? buildSystemPolicy();
-  const security = new SecurityService(input.storage, systemPolicy);
-  const permissions = security.getEffectivePermissions(input.ownerAgentId, input.activeAt);
-  const hardDenyReadPatterns = permissions.fs.read.hardDeny;
-  const hardDenyWritePatterns = permissions.fs.write.hardDeny;
-
-  return {
-    filesystem: {
-      readMode: "deny_only",
-      denyRead: expandSandboxPathPatterns([
-        ...hardDenyReadPatterns,
-        ...expandExactDirectoryReadChildren(hardDenyReadPatterns),
-      ]),
-      allowRead: [],
-      writeMode: "deny_only",
-      allowWrite: [],
-      denyWrite: expandSandboxPathPatterns(hardDenyWritePatterns),
-      allowGitConfig: true,
-    },
-    network: {
-      mode: "deny_only",
-      allowedDomains: [],
-      deniedDomains: dedupeStrings(systemPolicy.network.hardDenyHosts),
-      allowLocalBinding: true,
-    },
-    allowPty: true,
-    enableWeakerNetworkIsolation: true,
-  };
-}
-
 function expandSandboxPathPatterns(patterns: readonly string[]): string[] {
   const expanded: string[] = [];
 
@@ -205,33 +188,79 @@ export async function executeSandboxedBash(
   });
 }
 
-export async function executeFullAccessSandboxedBash(
-  input: ExecuteFullAccessSandboxedBashInput,
+export async function executeUnsandboxedBash(
+  input: ExecuteUnsandboxedBashInput,
 ): Promise<SandboxedBashResult> {
   const ownerAgentId = requireOwnerAgentId(input.context);
-  const systemPolicy = buildSystemPolicy({ security: input.context.securityConfig });
-  const security = new SecurityService(input.context.storage, systemPolicy);
-  const cwd = await resolveFullAccessSandboxCwd({
+  const cwd = await resolveUnsandboxedBashCwd({
     context: input.context,
-    security,
     ...(input.cwd === undefined ? {} : { requestedCwd: input.cwd }),
   });
-  const sandboxConfig = buildFullAccessSandboxConfigForAgent({
-    storage: input.context.storage,
+  const timeout = Math.max(1, Math.floor(input.timeoutMs));
+  const timeoutController = new AbortController();
+  const timeoutHandle = setTimeout(() => timeoutController.abort(), timeout);
+  const abortSignal =
+    input.context.abortSignal == null
+      ? timeoutController.signal
+      : AbortSignal.any([input.context.abortSignal, timeoutController.signal]);
+
+  logger.info("bash full-access host exec start", {
+    sessionId: input.context.sessionId,
     ownerAgentId,
-    systemPolicy,
+    toolCallId: input.context.toolCallId,
+    cwd: shortenPathForLog(cwd),
+    timeoutMs: timeout,
+    command: truncateForLog(input.command),
   });
 
-  return await executeBashInSandbox({
-    context: input.context,
-    command: input.command,
-    cwd,
-    timeoutMs: input.timeoutMs,
-    ownerAgentId,
-    security,
-    sandboxConfig,
-    logPrefix: "bash full-access sandbox exec",
-  });
+  try {
+    const result = await runUnsandboxedShellCommand({
+      command: input.command,
+      cwd,
+      abortSignal,
+      platform: input.platform ?? process.platform,
+      ...(input.shellInfo == null ? {} : { shellInfo: input.shellInfo }),
+    });
+
+    logger.info("bash full-access host exec done", {
+      sessionId: input.context.sessionId,
+      ownerAgentId,
+      toolCallId: input.context.toolCallId,
+      exitCode: result.exitCode,
+      signal: result.signal,
+      cwd: shortenPathForLog(cwd),
+    });
+
+    return {
+      ...result,
+      command: input.command,
+      cwd,
+      timeoutMs: timeout,
+    };
+  } catch (error) {
+    if (
+      isAbortError(error) &&
+      timeoutController.signal.aborted &&
+      !input.context.abortSignal?.aborted
+    ) {
+      logger.info("bash full-access host exec timeout", {
+        sessionId: input.context.sessionId,
+        ownerAgentId,
+        toolCallId: input.context.toolCallId,
+        timeoutMs: timeout,
+        cwd: shortenPathForLog(cwd),
+      });
+      throw toolRecoverableError(`The bash command timed out after ${timeout}ms.`, {
+        code: "bash_timeout",
+        timeoutMs: timeout,
+        cwd,
+      });
+    }
+
+    throw error;
+  } finally {
+    clearTimeout(timeoutHandle);
+  }
 }
 
 async function executeBashInSandbox(input: {
@@ -394,42 +423,11 @@ async function resolveSandboxCwd(input: {
   return await assertExistingDirectoryCwd(normalizedPath);
 }
 
-async function resolveFullAccessSandboxCwd(input: {
+async function resolveUnsandboxedBashCwd(input: {
   requestedCwd?: string;
   context: ToolExecutionContext;
-  security: SecurityService;
 }): Promise<string> {
-  const { fallbackCwd, normalizedPath } = resolveCandidateCwd(input);
-  const access = input.security.checkFilesystemAccess({
-    ownerAgentId: requireOwnerAgentId(input.context),
-    kind: "fs.read",
-    targetPath: normalizedPath,
-    cwd: fallbackCwd,
-  });
-
-  if (access.result === "deny" && access.reason === "hard_deny") {
-    const scopes: PermissionScope[] = [{ kind: "fs.read", path: normalizedPath }];
-    const entries = compressPermissionScopesToEntries(scopes);
-    throw toolRecoverableError(
-      access.summary,
-      buildPermissionDeniedDetails({
-        requestable: true,
-        summary: access.summary,
-        guidance: BASH_SANDBOX_ESCALATION_GUIDANCE,
-        entries,
-        bashContext: {
-          command: "",
-          cwd: normalizedPath,
-          exitCode: null,
-          signal: null,
-          stdout: "",
-          stderr: "",
-        },
-        ...(input.context.toolCallId == null ? {} : { failedToolCallId: input.context.toolCallId }),
-      }),
-    );
-  }
-
+  const { normalizedPath } = resolveCandidateCwd(input);
   return await assertExistingDirectoryCwd(normalizedPath);
 }
 
@@ -695,6 +693,169 @@ function shortenPathForLog(value: string): string {
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
+}
+
+async function runUnsandboxedShellCommand(input: {
+  command: string;
+  cwd: string;
+  abortSignal: AbortSignal;
+  platform: NodeJS.Platform;
+  shellInfo?: RuntimeShellInfo;
+}): Promise<SandboxExecResult> {
+  if (input.abortSignal.aborted) {
+    throw createAbortError();
+  }
+
+  return await new Promise<SandboxExecResult>((resolve, reject) => {
+    const shell =
+      input.shellInfo?.commandShell ??
+      detectRuntimeShellInfo({ platform: input.platform }).commandShell;
+    const command =
+      shell.syntax === "powershell" ? buildPowerShellCommand(input.command) : input.command;
+    const childEnv = sanitizeSandboxEnv(process.env);
+    if (input.platform === "win32") {
+      childEnv.SHELL = shell.executable;
+    }
+    const child = spawn(shell.executable, [...shell.args, command], {
+      cwd: input.cwd,
+      env: childEnv,
+      detached: input.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: input.platform === "win32",
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+
+    const finish = (fn: () => void) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      fn();
+    };
+
+    const killChild = async () => {
+      if (child.exitCode != null || child.signalCode != null) {
+        return;
+      }
+
+      try {
+        if (input.platform === "win32" && child.pid != null) {
+          if (await terminateWindowsProcessTree(child.pid)) {
+            return;
+          }
+          child.kill("SIGKILL");
+          return;
+        }
+        if (child.pid != null) {
+          process.kill(-child.pid, "SIGKILL");
+        } else {
+          child.kill("SIGKILL");
+        }
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Best-effort cleanup after timeout or cancellation.
+        }
+      }
+    };
+
+    let aborting = false;
+    const onAbort = () => {
+      aborting = true;
+      void killChild().finally(() => finish(() => reject(createAbortError())));
+    };
+
+    const cleanup = () => {
+      input.abortSignal.removeEventListener("abort", onAbort);
+      child.stdout?.removeAllListeners();
+      child.stderr?.removeAllListeners();
+      child.removeAllListeners();
+    };
+
+    input.abortSignal.addEventListener("abort", onAbort, { once: true });
+    if (input.abortSignal.aborted) {
+      onAbort();
+      return;
+    }
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      stdout += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      stderr += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
+    child.once("error", (error) => {
+      if (aborting) {
+        return;
+      }
+      finish(() => reject(error));
+    });
+    child.once("close", (exitCode, signal) => {
+      if (aborting) {
+        return;
+      }
+      finish(() =>
+        resolve({
+          stdout,
+          stderr,
+          exitCode,
+          signal,
+        }),
+      );
+    });
+  });
+}
+
+async function terminateWindowsProcessTree(pid: number): Promise<boolean> {
+  return await new Promise<boolean>((resolve) => {
+    const TASKKILL_TIMEOUT_MS = 5_000;
+    let taskkill: ChildProcess;
+    try {
+      taskkill = spawn("taskkill", ["/pid", String(pid), "/t", "/f"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+    } catch {
+      resolve(false);
+      return;
+    }
+
+    let settled = false;
+    const timeout = setTimeout(() => {
+      try {
+        taskkill.kill("SIGKILL");
+      } catch {
+        // Best-effort cleanup if taskkill itself gets stuck.
+      }
+      finish(false);
+    }, TASKKILL_TIMEOUT_MS);
+    const finish = (killed: boolean) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timeout);
+      taskkill.removeAllListeners();
+      resolve(killed);
+    };
+
+    taskkill.once("error", () => finish(false));
+    taskkill.once("close", (exitCode) => finish(exitCode === 0));
+  });
+}
+
+function buildPowerShellCommand(command: string): string {
+  return `${POWERSHELL_UTF8_OUTPUT_PREFIX}${command}\n${POWERSHELL_EXIT_CODE_RELAY_SUFFIX}`;
+}
+
+function createAbortError(): Error {
+  const error = new Error("The operation was aborted.");
+  error.name = "AbortError";
+  return error;
 }
 
 function isMissingPathError(error: unknown): boolean {

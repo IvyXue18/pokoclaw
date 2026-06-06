@@ -10,14 +10,24 @@ import type {
   AssistantMessageDeltaEvent,
   AssistantMessageStartedEvent,
   AssistantReasoningDeltaEvent,
+  AssistantResponseRetryingEvent,
   ToolCallCompletedEvent,
   ToolCallFailedEvent,
   ToolCallStartedEvent,
 } from "@/src/agent/events.js";
+import {
+  createLarkRetryFooterNotice,
+  type LarkRetryFooterNotice,
+} from "@/src/channels/lark/retry-footer.js";
 import type {
   OrchestratedRuntimeEventEnvelope,
   OrchestratedTaskRunEventEnvelope,
 } from "@/src/orchestration/outbound-events.js";
+import { appendCappedTextTail } from "@/src/shared/capped-text.js";
+
+export const LARK_REASONING_STATE_MAX_CHARS = 8_000;
+
+const LARK_REASONING_TRUNCATION_PREFIX = "...[earlier reasoning truncated]\n";
 
 export type LarkFooterStatus = "thinking" | "tool_running" | "waiting_approval" | null;
 
@@ -73,6 +83,7 @@ export interface LarkRunState {
   activeAssistantMessageId: string | null;
   activeToolSequenceBlockId: string | null;
   footerStatus: LarkFooterStatus;
+  footerNotice: LarkRetryFooterNotice | null;
   awaitingApprovalTarget: "user" | "main_agent" | null;
   reasoning: LarkReasoningState;
   terminal: LarkRunTerminal;
@@ -143,6 +154,8 @@ export function reduceLarkRunState(
       return onAssistantReasoningDelta(hydratedState, envelope.event);
     case "assistant_message_completed":
       return onAssistantMessageCompleted(hydratedState, envelope.event);
+    case "assistant_response_retrying":
+      return onAssistantResponseRetrying(hydratedState, envelope.event);
     case "tool_call_started":
       return onToolCallStarted(hydratedState, envelope.event);
     case "tool_call_completed":
@@ -179,6 +192,7 @@ function createInitialRunState(input: {
     activeAssistantMessageId: null,
     activeToolSequenceBlockId: null,
     footerStatus: null,
+    footerNotice: null,
     awaitingApprovalTarget: null,
     reasoning: {
       content: "",
@@ -214,6 +228,8 @@ function onAssistantMessageStarted(
     ...state,
     activeAssistantMessageId: event.messageId,
     footerStatus: "thinking",
+    // Preserve retry progress after AgentLoop starts the next attempt; clear it
+    // when the model emits real progress such as reasoning, text, or tool calls.
     awaitingApprovalTarget: null,
     reasoning: {
       ...state.reasoning,
@@ -260,6 +276,7 @@ function onAssistantMessageDelta(
         ? null
         : state.activeToolSequenceBlockId,
     footerStatus: null,
+    footerNotice: null,
     awaitingApprovalTarget: null,
     reasoning: {
       ...state.reasoning,
@@ -278,12 +295,13 @@ function onAssistantReasoningDelta(
   return {
     ...state,
     footerStatus: "thinking",
+    footerNotice: null,
     awaitingApprovalTarget: null,
     reasoning: {
       content:
         event.delta.length === 0
           ? state.reasoning.content
-          : `${state.reasoning.content}${event.delta}`,
+          : appendReasoningContentWithSeparator(state.reasoning.content, event.delta, ""),
       active: true,
       expanded: true,
     },
@@ -316,6 +334,7 @@ function onAssistantMessageCompleted(
     activeToolSequenceBlockId:
       existingBlock == null && hasVisibleText ? null : state.activeToolSequenceBlockId,
     footerStatus: null,
+    footerNotice: null,
     awaitingApprovalTarget: null,
     reasoning: {
       content:
@@ -325,6 +344,27 @@ function onAssistantMessageCompleted(
       active: false,
       expanded: false,
     },
+  };
+}
+
+function onAssistantResponseRetrying(
+  state: LarkRunState,
+  event: AssistantResponseRetryingEvent,
+): LarkRunState {
+  return {
+    ...state,
+    activeAssistantMessageId: event.messageId,
+    footerStatus: "thinking",
+    footerNotice: createLarkRetryFooterNotice(event),
+    awaitingApprovalTarget: null,
+    reasoning: {
+      ...state.reasoning,
+      active: false,
+      expanded: false,
+    },
+    terminal: "running",
+    terminalErrorKind: null,
+    terminalMessage: null,
   };
 }
 
@@ -367,6 +407,7 @@ function onToolCallStarted(state: LarkRunState, event: ToolCallStartedEvent): La
     ),
     activeToolSequenceBlockId,
     footerStatus: "tool_running",
+    footerNotice: null,
     awaitingApprovalTarget: null,
     reasoning: {
       ...state.reasoning,
@@ -392,6 +433,7 @@ function onToolCallCompleted(state: LarkRunState, event: ToolCallCompletedEvent)
         : block,
     ),
     footerStatus: hasRunningTool(state.blocks, event.toolCallId) ? "tool_running" : null,
+    footerNotice: null,
     awaitingApprovalTarget: null,
   };
 }
@@ -416,6 +458,7 @@ function onToolCallFailed(state: LarkRunState, event: ToolCallFailedEvent): Lark
         : block,
     ),
     footerStatus: hasRunningTool(state.blocks, event.toolCallId) ? "tool_running" : null,
+    footerNotice: null,
     awaitingApprovalTarget: null,
   };
 }
@@ -456,6 +499,7 @@ function finalizeRun(
     activeAssistantMessageId: null,
     activeToolSequenceBlockId: null,
     footerStatus: null,
+    footerNotice: null,
     awaitingApprovalTarget: null,
     reasoning: {
       ...state.reasoning,
@@ -485,6 +529,7 @@ function finalizeTaskRun(
     activeAssistantMessageId: null,
     activeToolSequenceBlockId: null,
     footerStatus: null,
+    footerNotice: null,
     awaitingApprovalTarget: null,
     reasoning: {
       ...state.reasoning,
@@ -509,6 +554,7 @@ export function markLarkRunAwaitingApproval(
     activeAssistantMessageId: null,
     activeToolSequenceBlockId: null,
     footerStatus: input.approvalTarget === "main_agent" ? "waiting_approval" : null,
+    footerNotice: null,
     awaitingApprovalTarget: input.approvalTarget,
     reasoning: {
       ...state.reasoning,
@@ -534,6 +580,7 @@ export function markLarkRunApprovalResolved(
     activeAssistantMessageId: null,
     activeToolSequenceBlockId: null,
     footerStatus: null,
+    footerNotice: null,
     awaitingApprovalTarget: null,
     reasoning: {
       ...state.reasoning,
@@ -588,10 +635,19 @@ function finalizeActiveToolSequenceIfNeeded(
 }
 
 function appendReasoningContent(existing: string, next: string): string {
-  if (existing.length === 0) {
-    return next;
-  }
-  return `${existing}\n\n${next}`;
+  return appendReasoningContentWithSeparator(existing, next, "\n\n");
+}
+
+function appendReasoningContentWithSeparator(
+  existing: string,
+  next: string,
+  separator: string,
+): string {
+  const content = existing.length === 0 ? next : `${separator}${next}`;
+  return appendCappedTextTail(existing, content, {
+    maxChars: LARK_REASONING_STATE_MAX_CHARS,
+    truncationPrefix: LARK_REASONING_TRUNCATION_PREFIX,
+  });
 }
 
 function resolvePendingPermissionRequestTools(
@@ -662,6 +718,7 @@ export function shouldHandleLarkRuntimeEvent(envelope: OrchestratedRuntimeEventE
     envelope.event.type === "assistant_message_delta" ||
     envelope.event.type === "assistant_reasoning_delta" ||
     envelope.event.type === "assistant_message_completed" ||
+    envelope.event.type === "assistant_response_retrying" ||
     envelope.event.type === "tool_call_started" ||
     envelope.event.type === "tool_call_completed" ||
     envelope.event.type === "tool_call_failed" ||

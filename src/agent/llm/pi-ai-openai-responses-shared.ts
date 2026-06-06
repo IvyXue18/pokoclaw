@@ -41,6 +41,9 @@ import type {
   ResponseInput,
   ResponseStreamEvent,
 } from "openai/resources/responses/responses.js";
+import { appendCappedTextTail, capTextTail } from "@/src/shared/capped-text.js";
+
+export type ResponsesInput = Exclude<ResponseCreateParamsStreaming["input"], undefined>;
 
 export interface OpenAIResponsesStreamOptions {
   serviceTier?: ResponseCreateParamsStreaming["service_tier"];
@@ -69,6 +72,42 @@ type StreamToolCallBlock = Extract<AssistantMessage["content"][number], { type: 
   partialJson?: string;
 };
 type StreamBlock = StreamThinkingBlock | StreamTextBlock | StreamToolCallBlock;
+
+const STREAM_REASONING_CONTENT_MAX_CHARS = 100_000;
+const STREAM_REASONING_TRUNCATION_PREFIX = "...[earlier reasoning truncated]\n";
+
+/**
+ * Normalizes developer role to system for the Responses API.
+ *
+ * This is a hard invariant: the Responses API must never emit developer-role
+ * input items, even if a future upstream change allows `supportsDeveloperRole`
+ * in a compat layer. The responses format treats developer and system as
+ * equivalent, and pokoclaw normalizes to system everywhere.
+ */
+export function normalizeResponsesInputRoles(input: ResponsesInput): ResponsesInput {
+  if (!Array.isArray(input)) {
+    return input;
+  }
+
+  let changed = false;
+  const normalized = input.map((item) => {
+    if (!isRecord(item) || item.role !== "developer") {
+      return item;
+    }
+
+    changed = true;
+    return {
+      ...item,
+      role: "system" as const,
+    };
+  });
+
+  return changed ? normalized : input;
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> & { role?: unknown } {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 interface ResponsesReasoningSummaryPart {
   text: string;
@@ -164,6 +203,26 @@ function parseTextSignature(signature?: string): TextSignature | undefined {
     }
   }
   return { id: signature };
+}
+
+function reserveResponseItemId(preferredId: string, usedIds: Set<string>): string {
+  if (!usedIds.has(preferredId)) {
+    usedIds.add(preferredId);
+    return preferredId;
+  }
+
+  for (let attempt = 2; ; attempt += 1) {
+    const suffix = `_${attempt.toString(36)}`;
+    const candidateBase =
+      preferredId.length + suffix.length > 64
+        ? preferredId.slice(0, 64 - suffix.length).replace(/_+$/, "")
+        : preferredId;
+    const candidate = `${candidateBase}${suffix}`;
+    if (!usedIds.has(candidate)) {
+      usedIds.add(candidate);
+      return candidate;
+    }
+  }
 }
 
 function transformMessages(
@@ -336,6 +395,7 @@ export function convertResponsesMessages<TApi extends Api>(
     normalizeToolCallId(id),
   );
   const includeSystemPrompt = options?.includeSystemPrompt ?? true;
+  const usedResponseItemIds = new Set<string>();
 
   if (includeSystemPrompt && context.systemPrompt) {
     messages.push({
@@ -383,11 +443,15 @@ export function convertResponsesMessages<TApi extends Api>(
         assistantMsg.provider === model.provider &&
         assistantMsg.api === model.api;
 
-      for (const block of msg.content) {
+      for (const [blockIndex, block] of msg.content.entries()) {
         if (block.type === "thinking") {
           if (block.thinkingSignature) {
             try {
-              output.push(JSON.parse(block.thinkingSignature) as Record<string, unknown>);
+              const item = JSON.parse(block.thinkingSignature) as Record<string, unknown>;
+              if (typeof item.id === "string") {
+                usedResponseItemIds.add(item.id);
+              }
+              output.push(item);
             } catch {
               // thinkingSignature may be a plain string marker (e.g. "reasoning_content"
               // used as a DeepSeek compat marker), not JSON.  Keep the raw value.
@@ -398,10 +462,11 @@ export function convertResponsesMessages<TApi extends Api>(
           const parsedSignature = parseTextSignature(block.textSignature);
           let msgId = parsedSignature?.id;
           if (!msgId) {
-            msgId = `msg_${msgIndex}`;
+            msgId = `msg_${msgIndex}_${blockIndex}`;
           } else if (msgId.length > 64) {
             msgId = `msg_${shortHash(msgId)}`;
           }
+          msgId = reserveResponseItemId(msgId, usedResponseItemIds);
 
           output.push({
             type: "message",
@@ -418,6 +483,9 @@ export function convertResponsesMessages<TApi extends Api>(
           let itemId = itemIdRaw;
           if (isDifferentModel && itemId?.startsWith("fc_")) {
             itemId = undefined;
+          }
+          if (itemId != null) {
+            itemId = reserveResponseItemId(itemId, usedResponseItemIds);
           }
           output.push({
             type: "function_call",
@@ -536,8 +604,8 @@ export async function processResponsesStream<TApi extends Api>(
         currentItem.summary = currentItem.summary || [];
         const lastPart = currentItem.summary[currentItem.summary.length - 1];
         if (lastPart) {
-          currentBlock.thinking += event.delta;
-          lastPart.text += event.delta;
+          currentBlock.thinking = appendStreamReasoning(currentBlock.thinking, event.delta);
+          lastPart.text = appendStreamReasoning(lastPart.text, event.delta);
           stream.push({
             type: "thinking_delta",
             contentIndex: blockIndex(),
@@ -551,8 +619,8 @@ export async function processResponsesStream<TApi extends Api>(
         currentItem.summary = currentItem.summary || [];
         const lastPart = currentItem.summary[currentItem.summary.length - 1];
         if (lastPart) {
-          currentBlock.thinking += "\n\n";
-          lastPart.text += "\n\n";
+          currentBlock.thinking = appendStreamReasoning(currentBlock.thinking, "\n\n");
+          lastPart.text = appendStreamReasoning(lastPart.text, "\n\n");
           stream.push({
             type: "thinking_delta",
             contentIndex: blockIndex(),
@@ -617,7 +685,9 @@ export async function processResponsesStream<TApi extends Api>(
     } else if (event.type === "response.output_item.done") {
       const item = event.item as unknown as ResponsesStreamItem;
       if (item.type === "reasoning" && currentBlock?.type === "thinking") {
-        currentBlock.thinking = item.summary?.map((summary) => summary.text).join("\n\n") || "";
+        currentBlock.thinking = capStreamReasoning(
+          item.summary?.map((summary) => summary.text).join("\n\n") || "",
+        );
         currentBlock.thinkingSignature = JSON.stringify(item);
         stream.push({
           type: "thinking_end",
@@ -704,6 +774,20 @@ export async function processResponsesStream<TApi extends Api>(
       });
     }
   }
+}
+
+function appendStreamReasoning(existing: string, delta: string): string {
+  return appendCappedTextTail(existing, delta, {
+    maxChars: STREAM_REASONING_CONTENT_MAX_CHARS,
+    truncationPrefix: STREAM_REASONING_TRUNCATION_PREFIX,
+  });
+}
+
+function capStreamReasoning(value: string): string {
+  return capTextTail(value, {
+    maxChars: STREAM_REASONING_CONTENT_MAX_CHARS,
+    truncationPrefix: STREAM_REASONING_TRUNCATION_PREFIX,
+  });
 }
 
 function mapStopReason(status?: string): StopReason {

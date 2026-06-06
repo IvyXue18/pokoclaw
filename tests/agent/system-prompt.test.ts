@@ -25,6 +25,7 @@ import {
   buildToolUsageSection,
   buildWorkspaceRuntimeSection,
 } from "@/src/agent/system-prompt-sections.js";
+import { detectRuntimeShellInfo } from "@/src/runtime/shell-info.js";
 
 describe("agent system prompt", () => {
   test("builds the current structured sections and omits future empty sections", () => {
@@ -175,6 +176,34 @@ describe("agent system prompt", () => {
     expect(prompt.indexOf("## Skills")).toBeLessThan(prompt.indexOf("<available_skills>"));
   });
 
+  test("guides agents to use A2UI only for structured user input", () => {
+    const prompt = buildAgentSystemPrompt({
+      sessionPurpose: "chat",
+      agentKind: "main",
+    });
+
+    expect(prompt).toContain("## Interactive UI");
+    expect(prompt).toContain("A2UI lets you ask the user for structured input");
+    expect(prompt).toContain("Do not use A2UI just because the output is structured");
+    expect(prompt).toContain(
+      "If you are unsure whether A2UI is appropriate, default to not using it",
+    );
+    expect(prompt).toContain("read the `a2ui-author` skill before calling `publish_a2ui`");
+    expect(prompt).toContain("Showing a plan for review when the only expected reply is");
+  });
+
+  test("guides agents to send current-chat images through the native image tool", () => {
+    const prompt = buildAgentSystemPrompt({
+      sessionPurpose: "chat",
+      agentKind: "main",
+    });
+
+    expect(prompt).toContain("use `send_attachment`");
+    expect(prompt).toContain("set `type` to `image`");
+    expect(prompt).toContain("Do not replace it with a Markdown link");
+    expect(prompt).toContain("file path, A2UI surface, or ordinary text/card reply");
+  });
+
   test("defaults chat sessions without agentKind to the main-agent prompt", () => {
     const prompt = buildAgentSystemPrompt({
       sessionPurpose: "chat",
@@ -201,6 +230,7 @@ describe("agent system prompt", () => {
     const toolUsageIndex = prompt.indexOf("## Tool Usage");
     const permissionsIndex = prompt.indexOf("## Permissions");
     const bashIndex = prompt.indexOf("## Bash Tool");
+    const interactiveUiIndex = prompt.indexOf("## Interactive UI");
     const safetyIndex = prompt.indexOf("## Safety");
     const runtimeIndex = prompt.indexOf("## Workspace & Runtime");
 
@@ -214,7 +244,8 @@ describe("agent system prompt", () => {
     expect(toolUsageIndex).toBeGreaterThan(subagentIndex);
     expect(permissionsIndex).toBeGreaterThan(toolUsageIndex);
     expect(bashIndex).toBeGreaterThan(permissionsIndex);
-    expect(safetyIndex).toBeGreaterThan(bashIndex);
+    expect(interactiveUiIndex).toBeGreaterThan(bashIndex);
+    expect(safetyIndex).toBeGreaterThan(interactiveUiIndex);
     expect(runtimeIndex).toBe(-1);
   });
 
@@ -238,6 +269,63 @@ describe("agent system prompt", () => {
         "- If you are unsure about the current time, or need an exact time, use bash to get it.",
       ),
     ).toBe(true);
+  });
+
+  test("injects Windows PowerShell syntax guidance into the bash tool section", () => {
+    const prompt = buildAgentSystemPrompt({
+      sessionPurpose: "chat",
+      agentKind: "main",
+      currentDate: "2026-03-30",
+      timezone: "Asia/Shanghai",
+      shellInfo: detectRuntimeShellInfo({
+        platform: "win32",
+        env: {
+          ProgramFiles: "C:\\Program Files",
+        },
+        isExecutableAvailable: (candidate) =>
+          candidate === "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+      }),
+    });
+
+    expect(prompt).toContain("You are running on Windows.");
+    expect(prompt).toContain(
+      "The available shell syntax is PowerShell. Write `command` using PowerShell syntax.",
+    );
+    expect(prompt).not.toContain("The available shell syntax is cmd");
+    expect(prompt).not.toContain("Host platform:");
+  });
+
+  test("injects cmd syntax only when Windows falls back to cmd", () => {
+    const prompt = buildAgentSystemPrompt({
+      sessionPurpose: "chat",
+      agentKind: "main",
+      shellInfo: detectRuntimeShellInfo({
+        platform: "win32",
+        env: {
+          ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        },
+        isExecutableAvailable: (candidate) => candidate === "C:\\Windows\\System32\\cmd.exe",
+      }),
+    });
+
+    expect(prompt).toContain("You are running on Windows.");
+    expect(prompt).toContain(
+      "The available shell syntax is cmd. Write `command` using cmd syntax.",
+    );
+    expect(prompt).not.toContain("The available shell syntax is PowerShell");
+  });
+
+  test("does not change bash tool guidance on non-Windows hosts", () => {
+    const linuxShellInfo = detectRuntimeShellInfo({
+      platform: "linux",
+      env: {
+        SHELL: "/bin/zsh",
+      },
+    });
+
+    expect(buildBashFullAccessSection({ shellInfo: linuxShellInfo })).toBe(
+      buildBashFullAccessSection(),
+    );
   });
 
   test("keeps the prompt prefix stable when only the injected runtime date changes", () => {
@@ -322,20 +410,20 @@ describe("agent system prompt", () => {
       "Do not use `request_permissions` to recover a bash sandbox failure directly.",
     );
     expect(prompt).toContain(
-      "`full_access` still runs inside a high-permission sandbox; system hard-deny filesystem and network boundaries continue to apply.",
+      "`full_access` is approved host execution outside the bash sandbox and requires explicit approval.",
     );
     expect(prompt).toContain(
-      'Use `sandboxMode: "full_access"` only when higher-permission sandboxed execution is genuinely necessary',
+      'Use `sandboxMode: "full_access"` only when approved host execution outside the sandbox is genuinely necessary',
     );
     expect(prompt).toContain(
       "one short sentence explaining why this exact command needs broader execution right now",
     );
     expect(prompt).toContain("reduces manual approval friction");
     expect(prompt).toContain("materially improves system usability");
-    expect(prompt).toContain("Do not be unnecessarily conservative");
-    expect(prompt).toContain("`npm`, `node`, `git`, and `gh`");
+    expect(prompt).toContain("Balance autonomy and risk");
+    expect(prompt).toContain('broader prefixes like `["npm"]` or `["git"]`');
     expect(prompt).toContain(
-      'Example: `["npm"]` can fit `npm install`, `npm test`, or `npm run dev` in a Node project.',
+      'Example: repeated exact test runs can use `["npm","test"]` or the full command argv.',
     );
     expect(prompt).toContain(
       "For Feishu/Lark work, do not run `lark-cli` through `bash`; use `lark_doc`, `lark_base`, `lark_task`, or `lark_calendar` directly.",
@@ -521,7 +609,7 @@ describe("agent system prompt", () => {
     );
     expect(prompt).toContain('retry with `sandboxMode: "full_access"` and `justification`.');
     expect(prompt).toContain(
-      'Example: `["git"]` can fit common repository commands in a git-centric task.',
+      'Example: ongoing Node or repository work may justify broader prefixes like `["npm"]` or `["git"]` when multiple related subcommands are likely.',
     );
   });
 

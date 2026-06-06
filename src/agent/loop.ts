@@ -27,6 +27,11 @@ import type {
   AgentRuntimeEventInput,
   AgentToolCall,
 } from "@/src/agent/events.js";
+import {
+  getNextEmptyOutputLlmAttempt,
+  getRetryableLlmFailureWithoutVisibleOutput,
+  shouldRetrySuccessfulEmptyAssistantOutput,
+} from "@/src/agent/llm/empty-output-retry.js";
 import { isAgentLlmError } from "@/src/agent/llm/errors.js";
 import type {
   AgentAssistantContentBlock,
@@ -64,6 +69,7 @@ import {
   DEFAULT_CONFIG,
   DEFAULT_RUNTIME_APPROVAL_GRANT_TTL_MS,
   DEFAULT_RUNTIME_APPROVAL_TIMEOUT_MS,
+  DEFAULT_RUNTIME_MAX_EMPTY_OUTPUT_LLM_ATTEMPTS,
   DEFAULT_RUNTIME_MAX_TURNS,
 } from "@/src/config/defaults.js";
 import type {
@@ -81,10 +87,12 @@ import {
 import type { SessionRunAbortRegistry } from "@/src/runtime/cancel.js";
 import type { RuntimeControlService } from "@/src/runtime/control.js";
 import type { RuntimeModeService } from "@/src/runtime/runtime-modes.js";
+import { detectRuntimeShellInfo, type RuntimeShellInfo } from "@/src/runtime/shell-info.js";
 import { SessionSteerQueueRegistry, type SteerInput } from "@/src/runtime/steer-queue.js";
 import { buildSystemPolicy } from "@/src/security/policy.js";
 import type { PermissionRequest } from "@/src/security/scope.js";
 import { SecurityService } from "@/src/security/service.js";
+import { appendCappedTextTail } from "@/src/shared/capped-text.js";
 import { createSubsystemLogger } from "@/src/shared/logger.js";
 import { buildSubagentWorkspaceDir, POKOCLAW_WORKSPACE_DIR } from "@/src/shared/paths.js";
 import { resolveLocalCalendarContext } from "@/src/shared/time.js";
@@ -104,7 +112,7 @@ import {
   isToolFailure,
   normalizeToolFailure,
 } from "@/src/tools/core/errors.js";
-import type { ToolRegistry } from "@/src/tools/core/registry.js";
+import type { ToolRegistryLike } from "@/src/tools/core/registry.js";
 import {
   type ToolExecutionApprovalState,
   type ToolExecutionContext,
@@ -122,8 +130,11 @@ import {
 const logger = createSubsystemLogger("agent-loop");
 const ASSISTANT_RESPONSE_LOG_PREVIEW_MAX_LENGTH = 144;
 const ASSISTANT_REASONING_LOG_PREVIEW_MAX_LENGTH = 144;
-const EMPTY_OUTPUT_LLM_RETRY_LIMIT = 1;
 const EMPTY_OUTPUT_LLM_RETRY_BACKOFF_MS = 200;
+const ASSISTANT_REASONING_CAPTURE_MAX_CHARS = 100_000;
+const ASSISTANT_REASONING_EVENT_FLUSH_CHARS = 512;
+const ASSISTANT_REASONING_EVENT_FLUSH_MS = 250;
+const ASSISTANT_REASONING_TRUNCATION_PREFIX = "...[earlier reasoning truncated]\n";
 const UNKNOWN_ASSISTANT_ERROR_USAGE: MessageUsage = {
   input: 0,
   output: 0,
@@ -220,7 +231,7 @@ export interface AgentLoopDependencies {
   sessions: AgentSessionService;
   messages: MessagesRepo;
   models: ProviderRegistry | ProviderRegistrySource;
-  tools: ToolRegistry;
+  tools: ToolRegistryLike;
   skillsResolver?: AgentSkillsResolver;
   bootstrapResolver?: AgentBootstrapResolver;
   memoryResolver?: AgentMemoryResolver;
@@ -260,6 +271,7 @@ export class AgentLoop {
   private readonly approvalFlow: SessionApprovalFlowRegistry;
   private readonly steerQueue = new SessionSteerQueueRegistry();
   private readonly defaultMaxTurns: number;
+  private readonly emptyOutputLlmMaxAttempts: number;
   private readonly approvalTimeoutMs: number;
   private readonly approvalGrantTtlMs: number;
 
@@ -278,6 +290,8 @@ export class AgentLoop {
       );
     this.approvalFlow = deps.approvalFlow ?? new SessionApprovalFlowRegistry();
     this.defaultMaxTurns = deps.runtime?.maxTurns ?? DEFAULT_RUNTIME_MAX_TURNS;
+    this.emptyOutputLlmMaxAttempts =
+      deps.runtime?.maxEmptyOutputLlmAttempts ?? DEFAULT_RUNTIME_MAX_EMPTY_OUTPUT_LLM_ATTEMPTS;
     this.approvalTimeoutMs =
       deps.approvalTimeoutMs ??
       deps.runtime?.approvalTimeoutMs ??
@@ -311,7 +325,9 @@ export class AgentLoop {
     signal: AbortSignal;
     toolCallId: string;
     approvalState?: ToolExecutionApprovalState;
+    shellInfo?: RuntimeShellInfo | null;
   }): ToolExecutionContext {
+    const taskRun = new TaskRunsRepo(this.deps.storage).getByExecutionSessionId(input.sessionId);
     const runtimeControl = {
       submitApprovalDecision: (decision) => this.submitApprovalResponse(decision),
       getRuntimeStatus: (request) => {
@@ -353,9 +369,12 @@ export class AgentLoop {
       storage: this.deps.storage,
       abortSignal: input.signal,
       toolCallId: input.toolCallId,
+      ...(input.runId === undefined ? {} : { runId: input.runId }),
+      ...(taskRun == null ? {} : { taskRunId: taskRun.id }),
       ...(input.ownerAgentId === undefined ? {} : { ownerAgentId: input.ownerAgentId }),
       ...(input.agentKind === undefined ? {} : { agentKind: input.agentKind }),
       ...(input.approvalState == null ? {} : { approvalState: input.approvalState }),
+      ...(input.shellInfo === undefined ? {} : { shellInfo: input.shellInfo }),
       runtimeControl,
     };
   }
@@ -488,6 +507,7 @@ export class AgentLoop {
 
   async run(input: RunAgentLoopInput): Promise<RunAgentLoopResult> {
     const handle = this.deps.cancel.begin(input.sessionId);
+    // maxTurns = 0 means unlimited; otherwise it caps model turns for this run.
     const maxTurns = input.maxTurns ?? this.defaultMaxTurns;
     let context = this.deps.sessions.getContext(input.sessionId);
     const runtimeImagesByMessageId = new Map<string, AgentUserRuntimeImagePayload[]>(
@@ -530,6 +550,7 @@ export class AgentLoop {
         ? buildSubagentWorkspaceDir(ownerAgent.id)
         : null;
     const promptRuntimeContext = resolveLocalCalendarContext();
+    const shellInfo = detectRuntimeShellInfo();
     const memorySnapshot = this.memoryResolver.resolveForRun({
       agentKind: ownerAgent?.kind ?? null,
       privateWorkspaceDir,
@@ -571,6 +592,7 @@ export class AgentLoop {
       description: ownerAgent?.description ?? null,
       currentDate: promptRuntimeContext.currentDate,
       timezone: promptRuntimeContext.timezone,
+      shellInfo,
       workdir: ownerAgent?.workdir ?? null,
       privateWorkspaceDir,
       bootstrapPrompt: bootstrapSnapshot?.prompt ?? null,
@@ -598,6 +620,7 @@ export class AgentLoop {
       contextWindow: model.contextWindow,
       config: this.deps.compaction,
     });
+    let emptyOutputRetryCount = 0;
 
     try {
       this.recordEvent(events, {
@@ -614,7 +637,7 @@ export class AgentLoop {
       let runApprovalState = buildRuntimeModeToolExecutionState(
         this.deps.runtimeModes?.getEffectiveApprovalMode(context.session.ownerAgentId),
       );
-      for (let turn = 0; turn < maxTurns; turn += 1) {
+      for (let turn = 0; maxTurns === 0 || turn < maxTurns; turn += 1) {
         throwIfAborted(handle.signal);
         let turnToolExecutions = 0;
         logger.debug("starting model turn", {
@@ -638,11 +661,40 @@ export class AgentLoop {
         let sawStreamedReasoning = false;
         let streamedAssistantText = "";
         let streamedReasoningText = "";
+        let pendingReasoningDelta = "";
+        let lastReasoningEventFlushAt = 0;
         let streamedReasoningDeltaCount = 0;
         let streamedReasoningChars = 0;
         let overflowRecovered = false;
-        let emptyOutputRetryCount = 0;
         let response: AgentModelTurnResult;
+
+        const flushPendingReasoningDelta = (force = false) => {
+          if (pendingReasoningDelta.length === 0) {
+            return;
+          }
+          const now = Date.now();
+          if (
+            !force &&
+            pendingReasoningDelta.length < ASSISTANT_REASONING_EVENT_FLUSH_CHARS &&
+            now - lastReasoningEventFlushAt < ASSISTANT_REASONING_EVENT_FLUSH_MS
+          ) {
+            return;
+          }
+
+          const delta = pendingReasoningDelta;
+          pendingReasoningDelta = "";
+          lastReasoningEventFlushAt = now;
+          this.recordEvent(events, {
+            type: "assistant_reasoning_delta",
+            turn: turn + 1,
+            messageId: assistantMessageId,
+            delta,
+            sessionId: input.sessionId,
+            conversationId: context.session.conversationId,
+            branchId: context.session.branchId,
+            runId,
+          });
+        };
 
         while (true) {
           logger.info("requesting assistant response", {
@@ -720,7 +772,11 @@ export class AgentLoop {
               },
               onThinkingDelta: (event) => {
                 sawStreamedReasoning = true;
-                streamedReasoningText += event.delta;
+                streamedReasoningText = appendCappedTextTail(streamedReasoningText, event.delta, {
+                  maxChars: ASSISTANT_REASONING_CAPTURE_MAX_CHARS,
+                  truncationPrefix: ASSISTANT_REASONING_TRUNCATION_PREFIX,
+                });
+                pendingReasoningDelta += event.delta;
                 streamedReasoningDeltaCount += 1;
                 streamedReasoningChars += event.delta.length;
                 this.recordStreamDelta({
@@ -743,16 +799,7 @@ export class AgentLoop {
                     ),
                   });
                 }
-                this.recordEvent(events, {
-                  type: "assistant_reasoning_delta",
-                  turn: turn + 1,
-                  messageId: assistantMessageId,
-                  delta: event.delta,
-                  sessionId: input.sessionId,
-                  conversationId: context.session.conversationId,
-                  branchId: context.session.branchId,
-                  runId,
-                });
+                flushPendingReasoningDelta();
               },
             });
             break;
@@ -812,6 +859,7 @@ export class AgentLoop {
               sawStreamedReasoning = false;
               streamedAssistantText = "";
               streamedReasoningText = "";
+              pendingReasoningDelta = "";
               context = this.deps.sessions.getContext(input.sessionId);
               messages = [...context.messages];
               continue;
@@ -822,9 +870,13 @@ export class AgentLoop {
               sawStreamedText,
               sawStreamedReasoning,
               retryCount: emptyOutputRetryCount,
+              maxAttempts: this.emptyOutputLlmMaxAttempts,
             });
             if (emptyOutputRetryError != null) {
               emptyOutputRetryCount += 1;
+              const retryAttempt = getNextEmptyOutputLlmAttempt({
+                retryCount: emptyOutputRetryCount,
+              });
               logger.warn("retrying assistant response after empty-output llm failure", {
                 sessionId: input.sessionId,
                 conversationId: context.session.conversationId,
@@ -836,8 +888,23 @@ export class AgentLoop {
                 modelId: model.id,
                 errorKind: emptyOutputRetryError.kind,
                 errorMessage: emptyOutputRetryError.message,
-                retryAttempt: emptyOutputRetryCount,
-                retryLimit: EMPTY_OUTPUT_LLM_RETRY_LIMIT,
+                retryAttempt,
+                maxAttempts: this.emptyOutputLlmMaxAttempts,
+              });
+              this.recordEvent(events, {
+                type: "assistant_response_retrying",
+                turn: turn + 1,
+                messageId: assistantMessageId,
+                attempt: retryAttempt,
+                maxAttempts: this.emptyOutputLlmMaxAttempts,
+                reason: "llm_failure_without_visible_output",
+                errorKind: emptyOutputRetryError.kind,
+                errorMessage: emptyOutputRetryError.message,
+                rawErrorMessage: emptyOutputRetryError.rawMessage ?? null,
+                sessionId: input.sessionId,
+                conversationId: context.session.conversationId,
+                branchId: context.session.branchId,
+                runId,
               });
               await waitForEmptyOutputRetryBackoff(handle.signal);
               continue;
@@ -868,6 +935,7 @@ export class AgentLoop {
 
         throwIfAborted(handle.signal);
 
+        flushPendingReasoningDelta(true);
         const assistantText = collectAssistantText(response.content);
         const reasoningText = collectAssistantThinking(response.content);
         const toolCalls = collectAgentToolCalls(response.content);
@@ -878,9 +946,13 @@ export class AgentLoop {
           sawStreamedText,
           sawStreamedReasoning,
           retryCount: emptyOutputRetryCount,
+          maxAttempts: this.emptyOutputLlmMaxAttempts,
         });
         if (successfulEmptyOutputRetry) {
           emptyOutputRetryCount += 1;
+          const retryAttempt = getNextEmptyOutputLlmAttempt({
+            retryCount: emptyOutputRetryCount,
+          });
           logger.warn("retrying assistant response after successful empty output", {
             sessionId: input.sessionId,
             conversationId: context.session.conversationId,
@@ -890,12 +962,25 @@ export class AgentLoop {
             runId,
             assistantMessageId,
             modelId: model.id,
-            retryAttempt: emptyOutputRetryCount,
-            retryLimit: EMPTY_OUTPUT_LLM_RETRY_LIMIT,
+            retryAttempt,
+            maxAttempts: this.emptyOutputLlmMaxAttempts,
+          });
+          this.recordEvent(events, {
+            type: "assistant_response_retrying",
+            turn: turn + 1,
+            messageId: assistantMessageId,
+            attempt: retryAttempt,
+            maxAttempts: this.emptyOutputLlmMaxAttempts,
+            reason: "successful_empty_output",
+            sessionId: input.sessionId,
+            conversationId: context.session.conversationId,
+            branchId: context.session.branchId,
+            runId,
           });
           await waitForEmptyOutputRetryBackoff(handle.signal);
           continue;
         }
+        emptyOutputRetryCount = 0;
         // Some runners will stream deltas incrementally, others may only return
         // the final assistant payload. We keep one event shape and only fall back
         // to a single full-text delta if nothing was streamed.
@@ -1071,6 +1156,7 @@ export class AgentLoop {
               runId,
               events,
               signal: handle.signal,
+              shellInfo,
               ...(runApprovalState == null ? {} : { approvalState: runApprovalState }),
             });
 
@@ -1492,6 +1578,7 @@ export class AgentLoop {
     runId: string;
     events: AgentRuntimeEvent[];
     signal: AbortSignal;
+    shellInfo: RuntimeShellInfo;
     approvalState?: ToolExecutionApprovalState;
   }): Promise<ExecutedToolCall> {
     const queuedSteer: SteerInput[] = [];
@@ -1515,18 +1602,20 @@ export class AgentLoop {
             agentKind: input.ownerAgent?.kind ?? null,
             signal: input.signal,
             toolCallId: input.toolCall.id,
+            shellInfo: input.shellInfo,
             ...(input.ownerAgent?.workdir == null ? {} : { cwd: input.ownerAgent.workdir }),
             ...(approvalState == null ? {} : { approvalState }),
           }),
           input.toolCall.args,
         );
 
+        const nextRunApprovalState = buildSubsequentToolCallApprovalState(approvalState);
         return {
           result,
           isError: false,
           queuedSteer,
           stopRemainingToolBatch: false,
-          ...(approvalState == null ? {} : { approvalState }),
+          ...(nextRunApprovalState == null ? {} : { approvalState: nextRunApprovalState }),
         };
       } catch (error) {
         if (!isToolApprovalRequired(error)) {
@@ -1612,6 +1701,7 @@ export class AgentLoop {
           decidedAt: approval.decidedAt,
         });
 
+        const nextRunApprovalState = buildSubsequentToolCallApprovalState(approvalState);
         return {
           result:
             input.toolCall.name === "request_permissions"
@@ -1649,7 +1739,7 @@ export class AgentLoop {
           isError: true,
           queuedSteer: [...queuedSteer, ...approval.queuedSteer],
           stopRemainingToolBatch: approval.actor === "user:intervention",
-          ...(approvalState == null ? {} : { approvalState }),
+          ...(nextRunApprovalState == null ? {} : { approvalState: nextRunApprovalState }),
         };
       }
     }
@@ -1666,6 +1756,7 @@ export class AgentLoop {
       runId: string;
       events: AgentRuntimeEvent[];
       signal: AbortSignal;
+      shellInfo: RuntimeShellInfo;
     };
     approval: ApprovalWaitOutcome & { approvalId: number; request: PermissionRequest };
     approvalState?: ToolExecutionApprovalState;
@@ -1679,6 +1770,7 @@ export class AgentLoop {
         toolName: input.input.toolCall.name,
         runId: input.input.runId,
       });
+      const approvalState = buildSubsequentToolCallApprovalState(input.approvalState);
       return {
         result: textToolResult(
           renderPermissionRequestResultBlock({
@@ -1693,7 +1785,7 @@ export class AgentLoop {
         isError: false,
         queuedSteer: input.queuedSteer,
         stopRemainingToolBatch: false,
-        ...(input.approvalState == null ? {} : { approvalState: input.approvalState }),
+        ...(approvalState == null ? {} : { approvalState }),
       };
     }
 
@@ -1705,6 +1797,7 @@ export class AgentLoop {
         retryToolCallId: input.retryToolCallId,
         runId: input.input.runId,
       });
+      const approvalState = buildSubsequentToolCallApprovalState(input.approvalState);
       return {
         result: textToolResult(
           `${renderPermissionRequestResultBlock({
@@ -1720,7 +1813,7 @@ export class AgentLoop {
         isError: true,
         queuedSteer: input.queuedSteer,
         stopRemainingToolBatch: false,
-        ...(input.approvalState == null ? {} : { approvalState: input.approvalState }),
+        ...(approvalState == null ? {} : { approvalState }),
       };
     }
 
@@ -1747,6 +1840,7 @@ export class AgentLoop {
           agentKind: input.input.ownerAgent?.kind ?? null,
           signal: input.input.signal,
           toolCallId: retryTarget.id,
+          shellInfo: input.input.shellInfo,
           ...(input.input.ownerAgent?.workdir == null
             ? {}
             : { cwd: input.input.ownerAgent.workdir }),
@@ -1763,6 +1857,7 @@ export class AgentLoop {
         runId: input.input.runId,
       });
 
+      const approvalState = buildSubsequentToolCallApprovalState(input.approvalState);
       return {
         result: {
           content: [
@@ -1786,7 +1881,7 @@ export class AgentLoop {
         isError: false,
         queuedSteer: input.queuedSteer,
         stopRemainingToolBatch: false,
-        ...(input.approvalState == null ? {} : { approvalState: input.approvalState }),
+        ...(approvalState == null ? {} : { approvalState }),
       };
     } catch (error) {
       const failure = normalizeToolFailure(error);
@@ -1803,6 +1898,7 @@ export class AgentLoop {
         runId: input.input.runId,
       });
 
+      const approvalState = buildSubsequentToolCallApprovalState(input.approvalState);
       return {
         result: {
           content: [
@@ -1834,7 +1930,7 @@ export class AgentLoop {
         isError: true,
         queuedSteer: input.queuedSteer,
         stopRemainingToolBatch: false,
-        ...(input.approvalState == null ? {} : { approvalState: input.approvalState }),
+        ...(approvalState == null ? {} : { approvalState }),
       };
     }
   }
@@ -2095,48 +2191,6 @@ function appendMessageAndHydrate(input: {
   };
 }
 
-function shouldRetrySuccessfulEmptyAssistantOutput(input: {
-  assistantText: string;
-  reasoningText: string;
-  toolCallsRequested: number;
-  sawStreamedText: boolean;
-  sawStreamedReasoning: boolean;
-  retryCount: number;
-}): boolean {
-  if (
-    input.retryCount >= EMPTY_OUTPUT_LLM_RETRY_LIMIT ||
-    input.sawStreamedText ||
-    input.sawStreamedReasoning
-  ) {
-    return false;
-  }
-
-  return (
-    input.assistantText.length === 0 &&
-    input.reasoningText.length === 0 &&
-    input.toolCallsRequested === 0
-  );
-}
-
-function getRetryableLlmFailureWithoutVisibleOutput(input: {
-  error: unknown;
-  sawStreamedText: boolean;
-  sawStreamedReasoning: boolean;
-  retryCount: number;
-}): import("@/src/agent/llm/errors.js").AgentLlmError | null {
-  if (
-    input.retryCount >= EMPTY_OUTPUT_LLM_RETRY_LIMIT ||
-    !isAgentLlmError(input.error) ||
-    !input.error.retryable ||
-    input.sawStreamedText ||
-    input.sawStreamedReasoning
-  ) {
-    return null;
-  }
-
-  return input.error;
-}
-
 async function waitForEmptyOutputRetryBackoff(signal: AbortSignal): Promise<void> {
   await delay(EMPTY_OUTPUT_LLM_RETRY_BACKOFF_MS, undefined, { signal });
 }
@@ -2271,6 +2325,23 @@ function collectAgentToolCalls(content: AgentAssistantContentBlock[]): AgentTool
         ]
       : [],
   );
+}
+
+function buildSubsequentToolCallApprovalState(
+  state: ToolExecutionApprovalState | undefined,
+): ToolExecutionApprovalState | undefined {
+  if (state == null) {
+    return undefined;
+  }
+
+  return {
+    ...(state.runtimeModeAutoApproval == null
+      ? {}
+      : { runtimeModeAutoApproval: state.runtimeModeAutoApproval }),
+    ...(state.ephemeralPermissionScopes == null
+      ? {}
+      : { ephemeralPermissionScopes: state.ephemeralPermissionScopes }),
+  };
 }
 
 function findAssistantToolCallById(messages: Message[], toolCallId: string): AgentToolCall | null {

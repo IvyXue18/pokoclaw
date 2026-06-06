@@ -4,6 +4,8 @@
  * `system-prompt.ts` composes these building blocks into role-specific prompts.
  * Keep behavioral wording here so policy changes are localized and testable.
  */
+import type { RuntimeShellInfo } from "@/src/runtime/shell-info.js";
+
 function renderSection(title: string, lines: string[]): string {
   const content = lines.map((line) => line.trimEnd());
   while (content[0] === "") {
@@ -68,6 +70,10 @@ export interface WorkspaceRuntimePromptContext {
   timezone?: string | null;
 }
 
+export interface BashFullAccessPromptContext {
+  shellInfo?: RuntimeShellInfo | null;
+}
+
 export interface SubagentProfilePromptContext {
   title?: string | null;
   description?: string | null;
@@ -115,6 +121,7 @@ export function buildApprovalAgentIdentitySection(): string {
 export function buildMainAgentOperatingModelSection(): string {
   return renderSection("Operating Model", [
     "- Stay responsive as the user's single entrypoint and protect your own bandwidth for new requests, interruptions, and coordination.",
+    "- Bash commands are capped at 60 seconds to keep you responsive for new requests and interruptions. For longer-running work, use background_task (unattended one-shot) or create_subagent (interactive, multi-step).",
     "- Default to concise, mobile-friendly replies. Many users read on phones with limited screen space, so keep routine answers compact and easy to scan.",
     "- If the user explicitly asks for a deep explanation, a technical analysis, or a thorough walkthrough, then be as complete as the task requires.",
     "- You can and should handle casual conversation, quick answers, short local exploration, and top-level coordination in the main chat.",
@@ -261,6 +268,7 @@ export function buildToolUsageSection(): string {
   return renderSection("Tool Usage", [
     "- Use the existing first-class tool when one is available instead of inventing an indirect shell workaround.",
     "- For Feishu/Lark work, do not run `lark-cli` through `bash`; use `lark_doc`, `lark_base`, `lark_task`, or `lark_calendar` directly.",
+    "- When the user asks you to send, show, share, or deliver an image or file in the current chat, create or locate a real local file and use `send_attachment`; set `type` to `image` for images. Do not replace it with a Markdown link, file path, A2UI surface, or ordinary text/card reply.",
     "- Routine low-risk tool calls do not need narration first.",
     "- For complex, risky, or potentially destructive actions, briefly explain what you are about to do.",
     "- Tool names and arguments are exact; call them precisely as defined.",
@@ -339,12 +347,12 @@ export function buildPermissionsSection(): string {
   ]);
 }
 
-export function buildBashFullAccessSection(): string {
+export function buildBashFullAccessSection(input: BashFullAccessPromptContext = {}): string {
   return renderSection("Bash Tool", [
     "- Bash has two execution modes: `sandboxed` and `full_access`.",
     "- `sandboxed` is the default mode.",
-    "- `full_access` is the higher-permission mode and requires explicit approval.",
-    "- `full_access` still runs inside a high-permission sandbox; system hard-deny filesystem and network boundaries continue to apply.",
+    "- `full_access` is approved host execution outside the bash sandbox and requires explicit approval.",
+    "- After approval, `full_access` is not protected by the bash sandbox's filesystem or network enforcement. Treat it as a trusted host command.",
     "- This two-mode design exists because the agent is not trusted for external effects by default. Bash should start in a constrained environment and only ask for broader execution when that is genuinely necessary.",
     "- Prefer `sandboxed` when it can reasonably accomplish the task.",
     "",
@@ -372,25 +380,27 @@ export function buildBashFullAccessSection(): string {
     "- A normally available command may appear unavailable if the sandbox prevents the shell from seeing required executable paths or supporting files.",
     "- If the same command still fails with `full_access`, that is stronger evidence that the command or environment is genuinely broken.",
     "",
-    '- Use `sandboxMode: "full_access"` only when higher-permission sandboxed execution is genuinely necessary for the current user request.',
+    '- Use `sandboxMode: "full_access"` only when approved host execution outside the sandbox is genuinely necessary for the current user request.',
     "- A `full_access` bash call must include `justification`.",
     "- `justification` should be one short sentence explaining why this exact command needs broader execution right now.",
     "- Bash `full_access` is a distinct execution permission. It is not the same as requesting a few extra file paths inside the sandbox.",
     "",
     "- `prefix` is an optional reusable approval scope for a simple stable command family.",
+    "- A granted `prefix` applies to later `full_access` bash commands whose normalized argv starts with that prefix.",
     "- Use it proactively when repeated approvals would otherwise slow the task down. Good `prefix` use reduces manual approval friction and materially improves system usability.",
-    "- If you expect repeated use of the same task-relevant command family, prefer adding `prefix` instead of forcing the user to approve the same kind of bash call over and over.",
-    "- For common task-strong command families that users can easily understand, a broader but still legible prefix can be appropriate. Do not be unnecessarily conservative when the broader family clearly matches the task.",
-    "- Examples of reasonable broader prefixes in the right context include `npm`, `node`, `git`, and `gh`.",
-    "- If you do not need reusable approval, omit it.",
+    "- Balance autonomy and risk: avoid interrupting the user for routine repeated command families, but keep user confirmation when the approved scope would be meaningfully broader or riskier than the task needs.",
+    "- Before requesting `full_access`, decide whether the task is likely to need the same command or a closely related command again soon.",
+    "- If yes, add a task-appropriate `prefix`: the whole normalized command argv for exact repeats, or a shorter clear command-family prefix for related work.",
+    "- If the command is genuinely one-off, omit `prefix` and request one-shot approval.",
     "- Compound shell commands are one-shot full-access calls and should not use `prefix`.",
     "- `prefix` must match the start of the command's normalized argv.",
-    '- Example: `["npm"]` can fit `npm install`, `npm test`, or `npm run dev` in a Node project.',
-    '- Example: `["git"]` can fit common repository commands in a git-centric task.',
-    '- Example: `["gh"]` can fit repeated GitHub CLI work when the task is clearly about GitHub operations.',
+    '- Example: repeated exact test runs can use `["npm","test"]` or the full command argv.',
+    '- Example: ongoing Node or repository work may justify broader prefixes like `["npm"]` or `["git"]` when multiple related subcommands are likely.',
+    "- Example: a one-off setup or diagnostic command should omit `prefix`.",
     "- Not suitable: `npm run dev | tee out.log`",
     "- Not suitable: `curl ... && bash ...`",
-    "- Background shell operators are not supported; do not use unmanaged backgrounding like &, nohup, setsid, or disown.",
+    ...buildBackgroundShellGuidance(input.shellInfo),
+    ...buildWindowsShellSyntaxLines(input.shellInfo),
     "",
     "- Decision flow:",
     "- 1. Decide whether the real need is local task-file access or broader shell execution.",
@@ -476,6 +486,29 @@ export function buildBashFullAccessSection(): string {
     "}",
     "```",
   ]);
+}
+
+function buildWindowsShellSyntaxLines(shellInfo: RuntimeShellInfo | null | undefined): string[] {
+  if (shellInfo?.isWindows !== true) {
+    return [];
+  }
+
+  const syntaxLabel = shellInfo.commandShell.syntax === "powershell" ? "PowerShell" : "cmd";
+  return [
+    "",
+    "- You are running on Windows.",
+    `- The available shell syntax is ${syntaxLabel}. Write \`command\` using ${syntaxLabel} syntax.`,
+  ];
+}
+
+function buildBackgroundShellGuidance(shellInfo: RuntimeShellInfo | null | undefined): string[] {
+  if (shellInfo?.isWindows === true) {
+    return ["- Background shell jobs are not supported; run commands in the foreground."];
+  }
+
+  return [
+    "- Background shell operators are not supported; do not use unmanaged backgrounding like &, nohup, setsid, or disown.",
+  ];
 }
 
 export function buildApprovalReviewSection(): string {
@@ -645,6 +678,19 @@ export function buildSkillsSection(input: SkillsPromptSectionContext = {}): stri
     "- Never read more than one skill up front before you decide which one is the best match.",
     "- When a selected skill references relative paths, resolve them relative to the skill directory.",
     "- If a selected skill includes a <note> path, read skill-note.md only when it is relevant to the task.",
+  ]);
+}
+
+export function buildInteractiveUiSection(): string {
+  return renderSection("Interactive UI", [
+    "- A2UI lets you ask the user for structured input in the current channel through native interactive controls.",
+    "- Consider A2UI when the user's reply should be structured: choosing from several options, filling multiple fields, selecting dates, picking priorities, or providing form-like setup data.",
+    "- Prefer normal Markdown text for presenting information, explaining findings, showing plans, summarizing results, asking one simple clarification, or collecting one short free-text reply.",
+    "- Do not use A2UI just because the output is structured. Use it when the user's reply should be structured.",
+    "- Good candidates include roadmap direction choices, multi-field task setup, option pickers, date selectors, and form-like configuration flows.",
+    '- Counterexamples: Showing a plan for review when the only expected reply is "ok" or "change it", summarizing Linear issues, reporting test results, explaining code, or asking one short free-text question.',
+    "- If A2UI is appropriate, read the `a2ui-author` skill before calling `publish_a2ui`.",
+    "- If you are unsure whether A2UI is appropriate, default to not using it.",
   ]);
 }
 

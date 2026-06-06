@@ -61,13 +61,73 @@
 
 仓库目前声明的版本是 `pnpm@10.15.0`。
 
-### 3. 安装依赖
+### 3. 运行宿主机 doctor
+
+在安装或启动 Pokoclaw 前，先运行宿主机 doctor：
+
+```bash
+pnpm doctor
+```
+
+如果 `pnpm` 还不可用，但仓库文件已经存在，可以直接运行脚本：
+
+```bash
+scripts/doctor.sh
+```
+
+doctor 是轻量、无副作用的宿主机检查。它会输出诊断和修复建议，但不应自己安装包、修改文件权限或改动系统安全设置。
+
+当前检查项：
+
+- 通用宿主机检查：
+  - Node.js 20+
+  - `pnpm`
+  - `ripgrep` 提供的 `rg`
+- macOS:
+  - 目前只执行通用检查
+- Linux:
+  - 通用检查
+  - `bubblewrap` 包提供的 `bwrap`，用于 sandboxed bash
+  - `socat`，用于 sandbox-runtime Linux 网络
+  - bubblewrap 文件系统 smoke test
+  - bubblewrap 网络 namespace smoke test
+- 原生 Windows-like shell（`MINGW*`、`MSYS*`、`CYGWIN*`）：
+  - 通用检查
+  - PowerShell 可用性
+  - cmd fallback 可用性
+  - 目前还不能使用 sandboxed bash
+  - 可运行启动需要明确设置 `[runtime] autopilot = true`，这会让命令直接以 full access 在 Windows 宿主机上运行，没有 Linux 沙箱隔离
+- WSL:
+  - 目前不支持；doctor 会带着清晰信息退出，并指向 GitHub 仓库
+
+Linux 宿主机必需能力：
+
+- `bwrap` 必须能够创建 Pokoclaw 所需的 namespace。这通常意味着允许 unprivileged user namespaces，或将 `bwrap` binary 配置为 setuid root。仅仅磁盘上存在 `/usr/bin/bwrap` 不够。
+
+入职期间不要安装 `zsh` 等无关便利工具。保持 Linux 宿主机接近普通用户/服务器环境，这样后续兼容性失败才可复现。
+
+在 Debian 或 Ubuntu 上，如果 doctor 报告缺少 Linux 依赖，先征得用户同意，再使用：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y bubblewrap socat ripgrep
+```
+
+在某些 Ubuntu 24.04 服务器上，需要让 `bwrap` setuid 才能通过这些 smoke checks：
+
+```bash
+sudo chmod u+s "$(command -v bwrap)"
+```
+
+只有在用户明确同意后才执行这个命令，然后重新运行两个 smoke checks。如果用户组织有更严格的安全策略，遵循其批准的 `bubblewrap` / user namespace 设置。
+
+### 4. 安装依赖
 
 ```bash
 pnpm install
 ```
 
-### 4. 进行早期环境检查
+### 5. 进行早期环境检查
 
 ```bash
 pnpm build
@@ -75,7 +135,7 @@ pnpm build
 
 在安装后使用此命令进行仓库和工具链检查。它在早期很有用，但尚不能验证用户的运行时配置。
 
-### 5. 了解主要命令
+### 6. 了解主要命令
 
 ```bash
 pnpm build
@@ -174,7 +234,7 @@ pnpm preflight
 - `[tools.web.search]`
 - `[tools.web.fetch]`
 
-在入职期间不要启用 `[runtime] autopilot = true`，除非用户明确要求减少审批提示并接受 Pokoclaw 将跳过符合条件的真人审批等待。
+在入职期间不要启用 `[runtime] autopilot = true`，除非用户明确要求减少审批提示并接受 Pokoclaw 将跳过符合条件的真人审批等待。在原生 Windows 上，因为目前还不能使用 sandboxed bash，这个设置也是启动所需的显式非安全宿主执行 opt-in。
 
 此阶段用于 LLM 配置。请在“阶段 3C：必要的飞书/Lark 设置”中单独完成渠道设置。
 
@@ -208,7 +268,7 @@ pnpm preflight
 pnpm start
 ```
 
-这是最终的入职检查，因为启动过程会从 `~/.pokoclaw/system/` 加载配置。
+`pnpm start` 会先运行宿主机 doctor，然后启动应用。这是最终的入职检查，因为启动过程会从 `~/.pokoclaw/system/` 加载配置。
 
 ### 2. 在有用时使用更广泛的仓库检查
 
@@ -232,6 +292,13 @@ Pokoclaw 目前在此流程中尚未提供内置的后台服务或自动重启�
 - 不一致的提供商或模型 ID
 - 提供商没有可用的模型映射
 - 对于本应可运行的设置，场景列表为空
+- 在原生 Windows 上，因未设置 `[runtime] autopilot = true` 导致启动失败；启用它意味着命令会直接以 full access 在 Windows 宿主机上运行，没有 Linux 沙箱隔离
+- Linux 沙箱设置失败：
+  - 缺少 `bwrap`、`socat` 或 `rg`
+  - 阶段 1 中的 bubblewrap namespace 或 setuid 失败
+  - sandboxed bash 网络/DNS 失败，例如 `curl` exit code 6 或 `Could not resolve host`
+
+对于 Linux 沙箱失败，不要安装无关包或更换 shell。先重新运行阶段 1 的 Linux 宿主机检查；如果宿主机检查通过，再查看 Pokoclaw 启动日志和 sandbox-runtime 初始化。
 
 当某些内容不明确时，解释差距并请用户做决定，而不要猜测。
 

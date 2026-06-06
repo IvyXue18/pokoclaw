@@ -187,7 +187,9 @@ describe("config loader", () => {
       recentTurnsPreserve: 3,
     });
     expect(config.runtime).toEqual({
-      maxTurns: 60,
+      maxTurns: 0,
+      maxEmptyOutputLlmAttempts: 5,
+      llmFirstResponseTimeoutMs: 45_000,
       approvalTimeoutMs: 180_000,
       approvalGrantTtlMs: 604_800_000,
       autopilot: false,
@@ -212,6 +214,16 @@ describe("config loader", () => {
           enabled: false,
         },
       },
+    });
+    expect(config.mcp).toEqual({
+      enabled: false,
+      catalogTtlMs: 86_400_000,
+      startupTimeoutMs: 30_000,
+      toolTimeoutMs: 120_000,
+      failureWindowMs: 300_000,
+      degradeAfterConsecutiveFailures: 3,
+      failStartupOnRequired: false,
+      servers: {},
     });
     expect(config.security).toEqual({
       filesystem: {
@@ -365,6 +377,7 @@ describe("config loader", () => {
         "maxOutputTokens = 16384",
         "supportsTools = true",
         "supportsVision = true",
+        'serviceTier = "fast"',
         "[models.catalog.reasoning]",
         "enabled = true",
         "[models.catalog.pricing]",
@@ -442,6 +455,7 @@ describe("config loader", () => {
       },
     });
     expect(config.models.catalog).toHaveLength(2);
+    expect(config.models.catalog[0]?.serviceTier).toBe("fast");
     expect(config.models.scenarios.chat).toEqual([
       "anthropic_main/claude-sonnet-4-5",
       "openai_main/gpt-5-mini",
@@ -471,6 +485,172 @@ describe("config loader", () => {
         },
       },
     });
+  });
+
+  test("loads MCP server config with secret and env refs", () => {
+    const config = buildAppConfigFromInputs(
+      {
+        mcp: {
+          catalog_ttl_ms: 86_400_000,
+          startup_timeout_ms: 30_000,
+          tool_timeout_ms: 120_000,
+          failure_window_ms: 300_000,
+          degrade_after_consecutive_failures: 3,
+          servers: {
+            linear: {
+              enabled: true,
+              transport: "streamable_http",
+              url: "https://mcp.linear.app/mcp",
+              bearer_token_ref: "secret://mcp/linear/apiKey",
+              tool_policy: "auto",
+              headers: {
+                "X-Workspace_ref": "env://MCP_WORKSPACE",
+              },
+            },
+            local_fs: {
+              enabled: true,
+              transport: "stdio",
+              command: "npx",
+              args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+              env: {
+                HOME_ref: "env://HOME",
+              },
+              tool_policy: "ask",
+            },
+          },
+        },
+      },
+      {
+        mcp: {
+          linear: {
+            apiKey: "linear-token",
+          },
+        },
+      },
+      {
+        MCP_WORKSPACE: "default",
+        HOME: "/Users/example",
+      },
+    );
+
+    expect(config.mcp).toEqual({
+      enabled: true,
+      catalogTtlMs: 86_400_000,
+      startupTimeoutMs: 30_000,
+      toolTimeoutMs: 120_000,
+      failureWindowMs: 300_000,
+      degradeAfterConsecutiveFailures: 3,
+      failStartupOnRequired: false,
+      servers: {
+        linear: {
+          enabled: true,
+          transport: "streamable_http",
+          url: "https://mcp.linear.app/mcp",
+          bearerToken: "linear-token",
+          headers: {
+            "X-Workspace": "default",
+          },
+          toolPolicy: "auto",
+          startupTimeoutMs: 30_000,
+          toolTimeoutMs: 120_000,
+          catalogTtlMs: 86_400_000,
+          failureWindowMs: 300_000,
+          degradeAfterConsecutiveFailures: 3,
+          failStartupOnRequired: false,
+        },
+        local_fs: {
+          enabled: true,
+          transport: "stdio",
+          command: "npx",
+          args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+          env: {
+            HOME: "/Users/example",
+          },
+          toolPolicy: "ask",
+          startupTimeoutMs: 30_000,
+          toolTimeoutMs: 120_000,
+          catalogTtlMs: 86_400_000,
+          failureWindowMs: 300_000,
+          degradeAfterConsecutiveFailures: 3,
+          failStartupOnRequired: false,
+        },
+      },
+    });
+  });
+
+  test("enables MCP when the mcp table is configured", () => {
+    const config = buildAppConfigFromInputs(
+      {
+        mcp: {
+          servers: {
+            linear: {
+              transport: "streamable_http",
+              url: "https://mcp.linear.app/mcp",
+            },
+          },
+        },
+      },
+      undefined,
+    );
+
+    expect(config.mcp.enabled).toBe(true);
+    expect(config.mcp.servers.linear).toMatchObject({
+      enabled: true,
+      transport: "streamable_http",
+      url: "https://mcp.linear.app/mcp",
+    });
+  });
+
+  test("rejects top-level MCP enabled switch", () => {
+    expect(() =>
+      buildAppConfigFromInputs(
+        {
+          mcp: {
+            enabled: true,
+          },
+        },
+        undefined,
+      ),
+    ).toThrow("config.toml mcp contains unknown key: enabled");
+  });
+
+  test("rejects MCP transport-specific fields", () => {
+    expect(() =>
+      buildAppConfigFromInputs(
+        {
+          mcp: {
+            servers: {
+              bad: {
+                transport: "stdio",
+                command: "node",
+                url: "https://mcp.example.com/mcp",
+              },
+            },
+          },
+        },
+        undefined,
+      ),
+    ).toThrow('config.toml mcp.servers.bad.url cannot be set when transport = "stdio"');
+  });
+
+  test("rejects MCP server names that cannot be used in stable tool names", () => {
+    expect(() =>
+      buildAppConfigFromInputs(
+        {
+          mcp: {
+            servers: {
+              "bad.name": {
+                transport: "stdio",
+                command: "node",
+              },
+            },
+          },
+        },
+        undefined,
+      ),
+    ).toThrow(
+      "config.toml mcp.servers.bad.name name must contain only letters, numbers, underscores, or hyphens",
+    );
   });
 
   test("loads secrets.toml when present", async () => {
@@ -530,6 +710,8 @@ describe("config loader", () => {
       [
         "[runtime]",
         "maxTurns = 24",
+        "maxEmptyOutputLlmAttempts = 3",
+        "llmFirstResponseTimeoutMs = 3000",
         "approvalTimeoutMs = 240000",
         "approvalGrantTtlMs = 172800000",
         "autopilot = true",
@@ -542,10 +724,21 @@ describe("config loader", () => {
 
     expect(config.runtime).toEqual({
       maxTurns: 24,
+      maxEmptyOutputLlmAttempts: 3,
+      llmFirstResponseTimeoutMs: 3_000,
       approvalTimeoutMs: 240_000,
       approvalGrantTtlMs: 172_800_000,
       autopilot: true,
     });
+  });
+
+  test("loads zero runtime max turns as unlimited", async () => {
+    const configPath = path.join(tempDir, "config.toml");
+    await writeFile(configPath, ["[runtime]", "maxTurns = 0", ""].join("\n"), "utf8");
+
+    const config = await loadConfig({ configTomlPath: configPath });
+
+    expect(config.runtime.maxTurns).toBe(0);
   });
 
   test("rejects invalid runtime autopilot config", async () => {
@@ -755,6 +948,33 @@ describe("config loader", () => {
 
     await expect(loadConfig({ configTomlPath: configPath })).rejects.toThrow(
       "config.toml models.scenarios contains unknown key: subagent",
+    );
+  });
+
+  test("rejects invalid model service tier values", async () => {
+    const configPath = path.join(tempDir, "config.toml");
+    await writeFile(
+      configPath,
+      [
+        "[providers.main]",
+        'api = "openai-responses"',
+        "",
+        "[[models.catalog]]",
+        'id = "gpt5"',
+        'provider = "main"',
+        'upstreamId = "openai/gpt-5"',
+        "contextWindow = 200000",
+        "maxOutputTokens = 16384",
+        "supportsTools = true",
+        "supportsVision = true",
+        'serviceTier = "turbo"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    await expect(loadConfig({ configTomlPath: configPath })).rejects.toThrow(
+      "config.toml models.catalog[0].serviceTier must be one of: auto, default, flex, scale, priority, fast",
     );
   });
 

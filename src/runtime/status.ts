@@ -12,6 +12,7 @@ import {
   type ProviderRegistrySource,
   resolveProviderRegistry,
 } from "@/src/agent/llm/provider-registry-source.js";
+import type { McpManagerStatusSnapshot } from "@/src/mcp/types.js";
 import type { RuntimeControlService } from "@/src/runtime/control.js";
 import { resolveSessionLiveState } from "@/src/runtime/live-state.js";
 import type {
@@ -47,6 +48,7 @@ export interface StatusModelSnapshot {
   upstreamModelId: string | null;
   modelApi: string | null;
   supportsReasoning: boolean | null;
+  serviceTier?: string | null;
   source: "latest_assistant" | "agent_default" | "scenario_default" | "unknown";
 }
 
@@ -88,6 +90,7 @@ export interface ConversationStatusSnapshot {
   latestTurnErrorMessage: string | null;
   activeRuns: StatusActiveRunSnapshot[];
   pendingApprovals: StatusPendingApprovalSnapshot[];
+  mcp: McpManagerStatusSnapshot | null;
 }
 
 export interface StatusPresentationSnapshot {
@@ -103,6 +106,9 @@ export class RuntimeStatusService {
       control: RuntimeControlService;
       models: ProviderRegistry | ProviderRegistrySource;
       runtimeModes?: RuntimeModeService;
+      mcp?: {
+        getStatusSnapshot(): McpManagerStatusSnapshot;
+      };
     },
   ) {}
 
@@ -188,6 +194,7 @@ export class RuntimeStatusService {
           : null,
       activeRuns,
       pendingApprovals,
+      mcp: this.deps.mcp?.getStatusSnapshot() ?? null,
     };
   }
 }
@@ -208,7 +215,13 @@ export function formatConversationStatusText(snapshot: ConversationStatusSnapsho
   if (snapshot.model.supportsReasoning != null) {
     lines.push(`Reasoning: ${snapshot.model.supportsReasoning ? "支持" : "不支持"}`);
   }
+  if (snapshot.model.serviceTier != null) {
+    lines.push(`Service tier: ${snapshot.model.serviceTier}`);
+  }
   lines.push(`运行模式：${formatRuntimeModeLine(snapshot.runtimeMode)}`);
+  if (snapshot.mcp != null) {
+    lines.push(...formatMcpTextLines(snapshot.mcp));
+  }
 
   lines.push("");
   lines.push("Usage");
@@ -256,6 +269,41 @@ export function formatConversationStatusText(snapshot: ConversationStatusSnapsho
   return lines.join("\n");
 }
 
+function formatMcpTextLines(snapshot: McpManagerStatusSnapshot): string[] {
+  if (!snapshot.enabled) {
+    return ["MCP：关闭"];
+  }
+
+  if (snapshot.servers.length === 0) {
+    return ["MCP：开启，无已配置 server"];
+  }
+
+  return ["MCP：开启", ...snapshot.servers.map((server) => `- ${formatMcpServerTextLine(server)}`)];
+}
+
+function formatMcpMarkdownLines(snapshot: McpManagerStatusSnapshot): string[] {
+  if (!snapshot.enabled) {
+    return ["**MCP**：关闭"];
+  }
+
+  if (snapshot.servers.length === 0) {
+    return ["**MCP**：开启，无已配置 server"];
+  }
+
+  return [
+    "**MCP**：开启",
+    ...snapshot.servers.map((server) => `- ${formatMcpServerMarkdownLine(server)}`),
+  ];
+}
+
+function formatMcpServerTextLine(server: McpManagerStatusSnapshot["servers"][number]): string {
+  return `${server.name}: ${server.state} / ${server.transport}`;
+}
+
+function formatMcpServerMarkdownLine(server: McpManagerStatusSnapshot["servers"][number]): string {
+  return `\`${server.name}\`: ${server.state} / ${server.transport}`;
+}
+
 export function buildConversationStatusPresentation(
   snapshot: ConversationStatusSnapshot,
 ): StatusPresentationSnapshot {
@@ -270,7 +318,11 @@ export function buildConversationStatusPresentation(
         ...(snapshot.model.supportsReasoning == null
           ? []
           : [`**Reasoning**: ${snapshot.model.supportsReasoning ? "支持" : "不支持"}`]),
+        ...(snapshot.model.serviceTier == null
+          ? []
+          : [`**Service tier**: ${snapshot.model.serviceTier}`]),
         `**运行模式**：${formatRuntimeModeLine(snapshot.runtimeMode)}`,
+        ...(snapshot.mcp == null ? [] : formatMcpMarkdownLines(snapshot.mcp)),
       ].join("\n"),
       [
         "### Usage",
@@ -360,6 +412,7 @@ function resolveStatusModel(input: {
       upstreamModelId: input.latestAssistant.model ?? null,
       modelApi: input.latestAssistant.modelApi ?? null,
       supportsReasoning: latestAssistantModel?.reasoning?.enabled === true,
+      serviceTier: latestAssistantModel?.serviceTier ?? null,
       source: "latest_assistant",
     };
   }
@@ -386,6 +439,7 @@ function resolveStatusModel(input: {
     upstreamModelId: null,
     modelApi: null,
     supportsReasoning: null,
+    serviceTier: null,
     source: "unknown",
   };
 }
@@ -419,6 +473,7 @@ function modelToStatusSnapshot(
     upstreamModelId: model.upstreamId,
     modelApi: model.provider.api,
     supportsReasoning: model.reasoning?.enabled === true,
+    serviceTier: model.serviceTier ?? null,
     source,
   };
 }
@@ -567,6 +622,7 @@ function formatModelLine(model: StatusModelSnapshot): string {
     model.upstreamModelId,
     model.providerId,
     model.modelApi,
+    model.serviceTier == null ? null : `tier:${model.serviceTier}`,
   ].filter((value): value is string => value != null && value.length > 0);
   return parts.length > 0 ? parts.join(" / ") : "未知";
 }

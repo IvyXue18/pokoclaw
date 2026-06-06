@@ -5,11 +5,15 @@
  * streaming/completion execution, and normalizes usage + errors back into local
  * runtime contracts.
  */
+import { setImmediate as setImmediatePromise } from "node:timers/promises";
 import {
   type Api,
   type AssistantMessage,
+  type AssistantMessageEvent,
+  type Context,
   completeSimple,
   type Model,
+  type SimpleStreamOptions,
   type Tool,
   Type,
 } from "@mariozechner/pi-ai";
@@ -38,16 +42,22 @@ import { filterVisibleToolsForSession } from "@/src/agent/session-policy.js";
 import { createSubsystemLogger } from "@/src/shared/logger.js";
 import type { MessageUsage } from "@/src/storage/repos/messages.repo.js";
 import type { Message } from "@/src/storage/schema/types.js";
-import type { ToolRegistry } from "@/src/tools/core/registry.js";
+import type { ToolRegistryLike } from "@/src/tools/core/registry.js";
+import { getModelVisibleToolInputSchema } from "@/src/tools/core/schema.js";
 
 const COMPACTION_SUMMARY_PREFIX = "[Context Summary]";
 const PERMISSIVE_TOOL_PARAMETERS = Type.Object({}, { additionalProperties: true });
 const DEFAULT_REASONING_LEVEL = "medium";
 const logger = createSubsystemLogger("llm-bridge");
 const LOG_PREVIEW_LIMIT = 160;
+const STREAM_EVENT_LOOP_YIELD_EVERY_EVENTS = 256;
+const DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 45_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 120_000;
 const OPENAI_COMPAT_ROLE_OVERRIDE = {
   supportsDeveloperRole: false,
 } as const;
+
+type RequestServiceTier = "auto" | "default" | "flex" | "scale" | "priority";
 
 export interface PiBridgeTextDelta {
   delta: string;
@@ -64,7 +74,7 @@ export interface PiBridgeRunTurnInput {
   compactSummary: string | null;
   messages: Message[];
   resolveRuntimeImages?: AgentModelTurnInput["resolveRuntimeImages"];
-  tools: ToolRegistry;
+  tools: ToolRegistryLike;
   sessionPurpose?: string;
   agentKind?: string | null;
   signal: AbortSignal;
@@ -82,12 +92,27 @@ export interface PiBridgeRunTurnResult {
   errorMessage?: string;
 }
 
+export interface ResolvedProviderApiCredential {
+  apiKey: string;
+  accountId?: string;
+}
+
+export type ResolvedProviderApiKey = string | ResolvedProviderApiCredential;
+
 export interface ProviderApiKeyResolver {
-  resolveApiKey(provider: ResolvedProvider): Promise<string | undefined>;
+  resolveApiKey(provider: ResolvedProvider): Promise<ResolvedProviderApiKey | undefined>;
+}
+
+export interface PiBridgeOptions {
+  firstResponseTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
 }
 
 export class PiBridge {
-  constructor(private readonly providerApiKeyResolver?: ProviderApiKeyResolver) {}
+  constructor(
+    private readonly providerApiKeyResolver?: ProviderApiKeyResolver,
+    private readonly options: PiBridgeOptions = {},
+  ) {}
 
   async streamTurn(input: PiBridgeRunTurnInput): Promise<PiBridgeRunTurnResult> {
     // The bridge is intentionally thin: it translates our stored/session state
@@ -97,14 +122,15 @@ export class PiBridge {
     const tools = input.model.supportsTools
       ? buildPiTools(input.tools, input.sessionPurpose, input.agentKind)
       : null;
+    const contextMessages = buildPiContextMessages(
+      input.compactSummary,
+      input.messages,
+      input.model.supportsVision,
+      input.resolveRuntimeImages,
+    );
     const context = {
       ...(input.systemPrompt == null ? {} : { systemPrompt: input.systemPrompt }),
-      messages: buildPiContextMessages(
-        input.compactSummary,
-        input.messages,
-        input.model.supportsVision,
-        input.resolveRuntimeImages,
-      ),
+      messages: contextMessages,
     };
     if (tools != null) {
       Object.assign(context, { tools });
@@ -120,16 +146,43 @@ export class PiBridge {
       supportsVision: input.model.supportsVision,
     });
 
+    let watchdog: LlmStreamWatchdog | null = null;
+    let streamIterator: AsyncIterator<AssistantMessageEvent> | null = null;
     try {
-      const stream = streamWithNormalizedUpstreamUsage(
-        model,
-        context,
-        await buildPiStreamOptions(this.providerApiKeyResolver, input.model, input.signal, {
+      throwIfSignalAborted(input.signal, input.model);
+      const streamOptions = await buildPiStreamOptions(
+        this.providerApiKeyResolver,
+        input.model,
+        input.signal,
+        {
           enableReasoning: true,
-        }),
+        },
       );
+      throwIfSignalAborted(input.signal, input.model);
+      watchdog = new LlmStreamWatchdog({
+        parentSignal: input.signal,
+        model: input.model,
+        firstResponseTimeoutMs:
+          this.options.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS,
+        streamIdleTimeoutMs: this.options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+      });
+      const stream = streamWithNormalizedUpstreamUsage(model, context, {
+        ...streamOptions,
+        signal: watchdog.signal,
+      });
       let accumulatedText = "";
-      for await (const event of stream) {
+      let streamEventCount = 0;
+      streamIterator = stream[Symbol.asyncIterator]();
+      while (true) {
+        const next = await watchdog.race(streamIterator.next());
+        if (next.done === true) {
+          break;
+        }
+        const event = next.value;
+        streamEventCount += 1;
+        if (isSemanticModelStreamEvent(event)) {
+          watchdog.markSemanticEvent(event.type);
+        }
         switch (event.type) {
           case "text_delta":
             accumulatedText += event.delta;
@@ -146,9 +199,13 @@ export class PiBridge {
           default:
             break;
         }
+
+        if (streamEventCount % STREAM_EVENT_LOOP_YIELD_EVERY_EVENTS === 0) {
+          await setImmediatePromise();
+        }
       }
 
-      const finalMessage = await stream.result();
+      const finalMessage = await watchdog.race(stream.result());
       const contentSummary = summarizeAssistantContent(finalMessage.content);
       logger.debug("streaming llm turn finished", {
         modelId: input.model.id,
@@ -158,13 +215,19 @@ export class PiBridge {
       });
       return normalizeAssistantResult(finalMessage, "stream");
     } catch (error) {
-      const enrichedError = enrichCodexFetchFailure(error, input.model, "request");
+      if (streamIterator?.return != null) {
+        void streamIterator.return().catch(() => undefined);
+      }
+      const enrichedError =
+        watchdog?.failure ?? enrichCodexFetchFailure(error, input.model, "request");
       logRawLlmFailure("stream", input.model, enrichedError);
       throw normalizeAgentLlmError({
         error: enrichedError,
         provider: input.model.provider.id,
         model: input.model.id,
       });
+    } finally {
+      watchdog?.dispose();
     }
   }
 
@@ -197,13 +260,18 @@ export class PiBridge {
     });
 
     try {
-      const finalMessage = await completeSimple(
-        model,
-        context,
-        await buildPiStreamOptions(this.providerApiKeyResolver, input.model, input.signal, {
+      const streamOptions = await buildPiStreamOptions(
+        this.providerApiKeyResolver,
+        input.model,
+        input.signal,
+        {
           enableReasoning: true,
-        }),
+        },
       );
+      const finalMessage =
+        model.api === "openai-codex-responses"
+          ? await consumeStreamToCompletion(model, context, streamOptions)
+          : await completeSimple(model, context, streamOptions);
       const contentSummary = summarizeAssistantContent(finalMessage.content);
       logger.debug("non-stream llm turn finished", {
         modelId: input.model.id,
@@ -232,27 +300,28 @@ export class PiBridge {
     });
 
     try {
-      const finalMessage = await completeSimple(
-        model,
-        {
-          systemPrompt: input.systemPrompt,
-          messages: [
-            {
-              role: "user" as const,
-              content: [{ type: "text" as const, text: input.prompt }],
-              timestamp: Date.now(),
-            },
-          ],
-        },
-        await buildPiStreamOptions(
-          this.providerApiKeyResolver,
-          input.model,
-          input.signal ?? new AbortController().signal,
+      const context = {
+        systemPrompt: input.systemPrompt,
+        messages: [
           {
-            enableReasoning: false,
+            role: "user" as const,
+            content: [{ type: "text" as const, text: input.prompt }],
+            timestamp: Date.now(),
           },
-        ),
+        ],
+      };
+      const streamOptions = await buildPiStreamOptions(
+        this.providerApiKeyResolver,
+        input.model,
+        input.signal ?? new AbortController().signal,
+        {
+          enableReasoning: false,
+        },
       );
+      const finalMessage =
+        model.api === "openai-codex-responses"
+          ? await consumeStreamToCompletion(model, context, streamOptions)
+          : await completeSimple(model, context, streamOptions);
 
       const normalized = normalizeAssistantResult(finalMessage, "complete");
       logger.debug("compaction llm call finished", {
@@ -285,7 +354,7 @@ export class PiBridge {
 export class PiAgentModelRunner implements AgentModelRunner, CompactionModelRunner {
   constructor(
     private readonly bridge: PiBridge,
-    private readonly tools: ToolRegistry,
+    private readonly tools: ToolRegistryLike,
   ) {}
 
   runTurn(input: AgentModelTurnInput): Promise<AgentModelTurnResult> {
@@ -308,6 +377,206 @@ export class PiAgentModelRunner implements AgentModelRunner, CompactionModelRunn
 
   runCompaction(input: CompactionModelRunnerInput): Promise<CompactionModelRunnerResult> {
     return this.bridge.completeText(input);
+  }
+}
+
+async function consumeStreamToCompletion(
+  model: Model<Api>,
+  context: Context,
+  options: SimpleStreamOptions,
+): Promise<AssistantMessage> {
+  // Reuses the Codex streaming adapter for converter parity only. Non-streaming
+  // calls still rely on the caller-provided AbortSignal, not LlmStreamWatchdog.
+  const stream = streamWithNormalizedUpstreamUsage(model, context, options);
+  for await (const _event of stream) {
+    // Drain the stream so the adapter can assemble the final AssistantMessage.
+  }
+  return await stream.result();
+}
+
+type LlmStreamWatchdogTimeoutKind = "first_response" | "stream_idle";
+
+class LlmStreamWatchdog {
+  readonly controller = new AbortController();
+  failure: AgentLlmError | null = null;
+
+  private readonly timeoutPromise: Promise<never>;
+  private rejectTimeoutPromise!: (error: AgentLlmError) => void;
+  private timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
+  private sawSemanticEvent = false;
+
+  constructor(
+    private readonly input: {
+      parentSignal: AbortSignal;
+      model: ResolvedModel;
+      firstResponseTimeoutMs: number;
+      streamIdleTimeoutMs: number;
+    },
+  ) {
+    this.timeoutPromise = new Promise<never>((_resolve, reject) => {
+      this.rejectTimeoutPromise = reject;
+    });
+
+    if (input.parentSignal.aborted) {
+      this.failWithAbort();
+      return;
+    }
+
+    input.parentSignal.addEventListener("abort", this.handleParentAbort, { once: true });
+    this.scheduleTimeout("first_response", input.firstResponseTimeoutMs);
+  }
+
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  race<T>(operation: Promise<T>): Promise<T> {
+    if (this.failure != null) {
+      return Promise.reject(this.failure);
+    }
+
+    return Promise.race([operation, this.timeoutPromise]);
+  }
+
+  markSemanticEvent(eventType: AssistantMessageEvent["type"]): void {
+    if (this.disposed || this.failure != null) {
+      return;
+    }
+
+    if (!this.sawSemanticEvent) {
+      this.sawSemanticEvent = true;
+      logger.debug("llm first semantic stream event received", {
+        modelId: this.input.model.id,
+        provider: this.input.model.provider.id,
+        eventType,
+      });
+    }
+
+    this.scheduleTimeout("stream_idle", this.input.streamIdleTimeoutMs);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.clearTimeout();
+    this.input.parentSignal.removeEventListener("abort", this.handleParentAbort);
+  }
+
+  private readonly handleParentAbort = (): void => {
+    this.failWithAbort();
+  };
+
+  private failWithAbort(): void {
+    if (this.disposed || this.failure != null) {
+      return;
+    }
+
+    this.clearTimeout();
+    this.failure = new AgentLlmError({
+      kind: "aborted",
+      message: "Request was aborted",
+      retryable: false,
+      provider: this.input.model.provider.id,
+      model: this.input.model.id,
+      rawMessage: "Request was aborted",
+    });
+    this.controller.abort(this.input.parentSignal.reason);
+    this.rejectTimeoutPromise(this.failure);
+  }
+
+  private scheduleTimeout(kind: LlmStreamWatchdogTimeoutKind, timeoutMs: number): void {
+    this.clearTimeout();
+    if (timeoutMs <= 0 || this.disposed || this.failure != null) {
+      return;
+    }
+
+    this.timeoutHandle = setTimeout(() => {
+      this.failWithTimeout(kind, timeoutMs);
+    }, timeoutMs);
+    unrefTimer(this.timeoutHandle);
+  }
+
+  private failWithTimeout(kind: LlmStreamWatchdogTimeoutKind, timeoutMs: number): void {
+    if (this.disposed || this.failure != null) {
+      return;
+    }
+
+    if (this.input.parentSignal.aborted) {
+      this.failWithAbort();
+      return;
+    }
+
+    this.clearTimeout();
+    const message =
+      kind === "first_response"
+        ? `LLM first response timed out after ${timeoutMs}ms`
+        : `LLM stream idle timed out after ${timeoutMs}ms`;
+    this.failure = new AgentLlmError({
+      kind: "timeout",
+      message,
+      retryable: true,
+      provider: this.input.model.provider.id,
+      model: this.input.model.id,
+      rawMessage: message,
+    });
+    logger.warn("aborting llm request after stream watchdog timeout", {
+      modelId: this.input.model.id,
+      provider: this.input.model.provider.id,
+      timeoutKind: kind,
+      timeoutMs,
+      sawSemanticEvent: this.sawSemanticEvent,
+    });
+    this.rejectTimeoutPromise(this.failure);
+    this.controller.abort(this.failure);
+  }
+
+  private clearTimeout(): void {
+    if (this.timeoutHandle == null) {
+      return;
+    }
+
+    clearTimeout(this.timeoutHandle);
+    this.timeoutHandle = null;
+  }
+}
+
+function throwIfSignalAborted(signal: AbortSignal, model: ResolvedModel): void {
+  if (!signal.aborted) {
+    return;
+  }
+
+  throw new AgentLlmError({
+    kind: "aborted",
+    message: "Request was aborted",
+    retryable: false,
+    provider: model.provider.id,
+    model: model.id,
+    rawMessage: "Request was aborted",
+  });
+}
+
+function isSemanticModelStreamEvent(event: AssistantMessageEvent): boolean {
+  switch (event.type) {
+    case "text_start":
+    case "text_delta":
+    case "text_end":
+    case "thinking_start":
+    case "thinking_delta":
+    case "thinking_end":
+    case "toolcall_start":
+    case "toolcall_delta":
+    case "toolcall_end":
+      return true;
+    case "start":
+    case "done":
+    case "error":
+      return false;
+  }
+}
+
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+  if (typeof timer === "object" && timer !== null && "unref" in timer) {
+    (timer as { unref: () => void }).unref();
   }
 }
 
@@ -348,7 +617,7 @@ function buildPiContextMessages(
 }
 
 function buildPiTools(
-  registry: ToolRegistry,
+  registry: ToolRegistryLike,
   sessionPurpose?: string,
   agentKind?: string | null,
 ): Tool[] {
@@ -362,8 +631,8 @@ function buildPiTools(
   return visibleTools.map((tool) => ({
     name: tool.name,
     description: tool.description,
-    parameters: isObject(tool.inputSchema)
-      ? (tool.inputSchema as Tool["parameters"])
+    parameters: isObject(getModelVisibleToolInputSchema(tool))
+      ? (getModelVisibleToolInputSchema(tool) as Tool["parameters"])
       : PERMISSIVE_TOOL_PARAMETERS,
   }));
 }
@@ -381,18 +650,29 @@ async function buildPiStreamOptions(
     sessionId: string;
     maxTokens: number;
     apiKey?: string;
+    codexAccountId?: string;
     reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh";
+    serviceTier?: RequestServiceTier;
+    onPayload?: (
+      payload: unknown,
+      model: Model<Api>,
+    ) => unknown | undefined | Promise<unknown | undefined>;
   } = {
     signal,
     sessionId: model.id,
     maxTokens: model.maxOutputTokens,
   };
   let resolvedApiKey: string | undefined;
+  let resolvedCodexAccountId: string | undefined;
   try {
-    resolvedApiKey =
-      (await providerApiKeyResolver?.resolveApiKey(model.provider)) ??
-      model.provider.apiKey ??
-      undefined;
+    const resolvedCredential = await providerApiKeyResolver?.resolveApiKey(model.provider);
+    if (typeof resolvedCredential === "string") {
+      resolvedApiKey = resolvedCredential;
+    } else if (resolvedCredential != null) {
+      resolvedApiKey = resolvedCredential.apiKey;
+      resolvedCodexAccountId = resolvedCredential.accountId;
+    }
+    resolvedApiKey ??= model.provider.apiKey ?? undefined;
   } catch (error) {
     throw enrichCodexFetchFailure(error, model, "auth");
   }
@@ -402,12 +682,72 @@ async function buildPiStreamOptions(
       apiKey,
     });
   }
+  if (resolvedCodexAccountId != null && resolvedCodexAccountId.length > 0) {
+    options.codexAccountId = resolvedCodexAccountId;
+  }
 
   if (input.enableReasoning && model.reasoning?.enabled) {
     options.reasoning = model.reasoning.effort ?? DEFAULT_REASONING_LEVEL;
   }
 
+  const serviceTier = resolveRequestServiceTier(model.serviceTier);
+  if (serviceTier != null && shouldApplyOpenAIServiceTier(model)) {
+    options.serviceTier = serviceTier;
+    if (shouldInjectServiceTierViaPayloadHook(model)) {
+      options.onPayload = createServiceTierPayloadPatch(serviceTier);
+    }
+  }
+
   return options;
+}
+
+function resolveRequestServiceTier(
+  serviceTier: ResolvedModel["serviceTier"],
+): RequestServiceTier | undefined {
+  if (serviceTier == null) {
+    return undefined;
+  }
+  return serviceTier === "fast" ? "priority" : serviceTier;
+}
+
+function createServiceTierPayloadPatch(serviceTier: RequestServiceTier) {
+  // Used for pi-ai streamSimple adapters that do not read Pokoclaw's
+  // `options.serviceTier` extension. Custom adapters set service_tier directly.
+  return (payload: unknown): unknown | undefined => {
+    if (!isPlainObjectRecord(payload) || payload.service_tier !== undefined) {
+      return undefined;
+    }
+    payload.service_tier = serviceTier;
+    return undefined;
+  };
+}
+
+function shouldInjectServiceTierViaPayloadHook(model: ResolvedModel): boolean {
+  return resolvePiApi(model) === "openai-responses";
+}
+
+function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function shouldApplyOpenAIServiceTier(model: ResolvedModel): boolean {
+  const api = resolvePiApi(model);
+  const host = resolveServiceTierBaseUrlHost(model);
+  if (api === "openai-responses") {
+    return host === "api.openai.com";
+  }
+  if (api === "openai-codex-responses") {
+    return host === "chatgpt.com";
+  }
+  return false;
+}
+
+function resolveServiceTierBaseUrlHost(model: ResolvedModel): string | null {
+  try {
+    return new URL(resolvePiBaseUrl(model)).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
 }
 
 function toPiModel(model: ResolvedModel): Model<Api> {

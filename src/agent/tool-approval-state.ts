@@ -42,6 +42,9 @@ export function buildApprovedToolExecutionState(input: {
       approved: true,
       mode: "one_shot",
       approvalId: input.approvalId,
+      ...(input.baseState?.bashFullAccess?.toolCallId == null
+        ? {}
+        : { toolCallId: input.baseState.bashFullAccess.toolCallId }),
     };
   }
 
@@ -59,6 +62,14 @@ function dedupePermissionScopes(scopes: PermissionScope[]): PermissionScope[] {
 
     if ("prefix" in scope) {
       unique.set(`${scope.kind}:${scope.prefix.join("\u0000")}`, scope);
+      continue;
+    }
+
+    if (scope.kind === "mcp.tool") {
+      unique.set(
+        `${scope.kind}:${scope.server}:${scope.tool}:${scope.serverFingerprint}:${scope.catalogVersion}`,
+        scope,
+      );
       continue;
     }
 

@@ -85,13 +85,15 @@ authSource = "codex-local"
 
 如果用户需要网页搜索或网页获取功能，还需要配置 Tavily 提供商以及 `[tools.web.search]` 和 `[tools.web.fetch]`。
 
+MCP 是可选能力，不属于必要入职流程。用户明确需要 MCP 工具时，使用 `docs/mcp.md` 中支持的配置形态。
+
 ## 项目上下文文件
 
-Pokoclaw 会为工作目录位于 git 仓库内的智能体运行加载项目引导文件：
+Pokoclaw 会从配置的工作目录为智能体运行加载项目引导文件：
 
-- `<repo_root>/AGENTS.md`
-- `<repo_root>/CLAUDE.md`
-- 当工作目录嵌套在仓库根目录下时，加载 `<workdir>/CLAUDE.md`
+- 当工作目录位于 git 仓库内时，从仓库根目录加载配置文件，例如 `<repo_root>/AGENTS.md` 和 `<repo_root>/CLAUDE.md`。
+- 当工作目录不在 git 仓库内时，从工作目录本身加载配置文件，例如 `<workdir>/AGENTS.md` 和 `<workdir>/CLAUDE.md`。
+- 当工作目录嵌套在仓库根目录下时，也会加载 `<workdir>/CLAUDE.md`。
 
 这些文件会被注入到模型的系统提示词中，作为特定项目的上下文。默认最大限制为每个文件 8192 字节，如果文件超过此限制，则会显示截断标记。
 
@@ -171,6 +173,25 @@ connectionMode = "websocket"
 [channels.lark.default]
 appSecret = "在此粘贴你的飞书或 Lark App Secret"
 ```
+
+要创建快速服务层的 Codex 模型实例，添加一个指向同一上游模型的独立 catalog 条目，并设置 `serviceTier = "fast"`：
+
+```toml
+[[models.catalog]]
+id = "codex-gpt5.5-fast"
+provider = "openai_codex"
+upstreamId = "gpt-5.5"
+contextWindow = 400000
+maxOutputTokens = 16384
+supportsTools = true
+supportsVision = true
+serviceTier = "fast"
+[models.catalog.reasoning]
+enabled = true
+effort = "high"
+```
+
+`serviceTier = "fast"` 会在原生 Codex/OpenAI Responses 请求中作为 `service_tier = "priority"` 发送。它和 `reasoning.effort` 一样属于模型实例设置，因此场景可以明确选择普通条目或快速条目。
 
 ### 模板 B：通过环境变量使用 OpenRouter
 
@@ -317,6 +338,36 @@ autopilot = true
 ```
 
 更改此值后请重启 Pokoclaw。
+
+在原生 Windows 上，目前还不能使用 sandboxed bash。如果启用了 `[runtime] autopilot = true`，命令会直接以 full access 在 Windows 宿主机上运行，而不是使用 Linux 沙箱隔离。Pokoclaw 在 Windows 上默认使用 PowerShell 语法，只有 PowerShell 不可用时才回退到 cmd。只有在机器和工作区都接受这种信任模型时才启用。
+
+### Runtime 回合上限
+
+`runtime.maxTurns` 限制一次 agent run 中的模型回合数。一个模型回合就是一次模型请求；工具结果可能触发下一回合。
+
+默认值是 `0`，表示不限制回合数：
+
+```toml
+[runtime]
+maxTurns = 0
+```
+
+设置为正整数时，会对普通运行强制施加上限。
+
+### LLM 空输出重试
+
+当模型在产生任何可见输出前超时，或返回没有工具调用的空 assistant 消息时，Pokoclaw 会重试模型响应。默认总共尝试 5 次，包括首次请求。
+
+```toml
+[runtime]
+maxEmptyOutputLlmAttempts = 5
+llmFirstResponseTimeoutMs = 45000
+```
+
+Lark run card 会在 footer 中显示重试进度，例如：
+`🔁 模型调用出错，正在重试 2/5`.
+
+使用 `llmFirstResponseTimeoutMs` 可以缩短或延长每次尝试等待首个语义模型事件的时间。 本地测试可以设为 `3000`，以快速触发重试路径。
 
 ### 如果用户倾向于使用基于文件的秘密
 

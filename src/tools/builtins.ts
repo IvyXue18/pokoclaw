@@ -1,8 +1,10 @@
 import { DEFAULT_CONFIG } from "@/src/config/defaults.js";
 import type { AppConfig } from "@/src/config/schema.js";
+import { type A2uiPublisher, createPublishA2uiTool } from "@/src/tools/a2ui-publish.js";
 import { createBackgroundTaskTool } from "@/src/tools/background-task.js";
 import { createBashTool } from "@/src/tools/bash.js";
 import { ToolRegistry } from "@/src/tools/core/registry.js";
+import { BUILTIN_TOOL_SOURCE } from "@/src/tools/core/source.js";
 import { createCreateSubagentTool } from "@/src/tools/create-subagent.js";
 import { createScheduleTaskTool } from "@/src/tools/cron.js";
 import { createEditTool } from "@/src/tools/edit.js";
@@ -24,6 +26,7 @@ import { createQuerySystemDbTool } from "@/src/tools/query-system-db.js";
 import { createReadTool } from "@/src/tools/read.js";
 import { createRequestPermissionsTool } from "@/src/tools/request-permissions.js";
 import { createReviewPermissionRequestTool } from "@/src/tools/review-permission-request.js";
+import { createSendAttachmentTool } from "@/src/tools/send-attachment.js";
 import { createWaitTaskTool } from "@/src/tools/wait-task.js";
 import { createWebFetchTool } from "@/src/tools/web/fetch.js";
 import { createWebSearchTool } from "@/src/tools/web/search.js";
@@ -31,10 +34,13 @@ import { createWriteTool } from "@/src/tools/write.js";
 
 export function createBuiltinToolRegistry(
   config?: Pick<AppConfig, "providers" | "tools">,
+  integrations: {
+    a2uiPublisher?: A2uiPublisher;
+  } = {},
 ): ToolRegistry {
   const providers = config?.providers ?? DEFAULT_CONFIG.providers;
   const toolsConfig = config?.tools ?? DEFAULT_CONFIG.tools;
-  const registry = new ToolRegistry();
+  const registry = new ToolRegistry([], { source: BUILTIN_TOOL_SOURCE });
   registry.register(createBashTool());
   registry.register(createReadTool());
   registry.register(createWriteTool());
@@ -59,6 +65,12 @@ export function createBuiltinToolRegistry(
   registry.register(createBackgroundTaskTool());
   registry.register(createWaitTaskTool());
   registry.register(createListBackgroundTasksTool());
+  registry.register(createSendAttachmentTool());
+  registry.register(
+    createPublishA2uiTool(
+      integrations.a2uiPublisher == null ? {} : { publisher: integrations.a2uiPublisher },
+    ),
+  );
   if (toolsConfig.web.search.enabled) {
     const providerId = toolsConfig.web.search.provider;
     const providerConfig = providerId == null ? null : (providers[providerId] ?? null);

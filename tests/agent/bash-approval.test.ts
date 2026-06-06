@@ -1,8 +1,9 @@
+import { Type } from "@sinclair/typebox";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-const { executeSandboxedBashMock, executeFullAccessSandboxedBashMock } = vi.hoisted(() => ({
+const { executeSandboxedBashMock, executeUnsandboxedBashMock } = vi.hoisted(() => ({
   executeSandboxedBashMock: vi.fn(),
-  executeFullAccessSandboxedBashMock: vi.fn(),
+  executeUnsandboxedBashMock: vi.fn(),
 }));
 
 import type { AgentAssistantContentBlock } from "@/src/agent/llm/messages.js";
@@ -12,16 +13,20 @@ import { AgentSessionService } from "@/src/agent/session.js";
 import { DEFAULT_CONFIG } from "@/src/config/defaults.js";
 import type { AppConfig } from "@/src/config/schema.js";
 import { SessionRunAbortRegistry } from "@/src/runtime/cancel.js";
+import type { ExecuteUnsandboxedBashInput } from "@/src/security/sandbox.js";
 import { MessagesRepo } from "@/src/storage/repos/messages.repo.js";
 import { SessionsRepo } from "@/src/storage/repos/sessions.repo.js";
 import { createBashTool } from "@/src/tools/bash.js";
 import { toolRecoverableError } from "@/src/tools/core/errors.js";
 import { ToolRegistry } from "@/src/tools/core/registry.js";
+import { defineTool, textToolResult } from "@/src/tools/core/types.js";
 import {
   createTestDatabase,
   destroyTestDatabase,
   type TestDatabaseHandle,
 } from "@/tests/storage/helpers/test-db.js";
+
+const originalProcessPlatformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
 
 vi.mock("@/src/security/sandbox.js", async () => {
   const actual = await vi.importActual<typeof import("@/src/security/sandbox.js")>(
@@ -31,7 +36,7 @@ vi.mock("@/src/security/sandbox.js", async () => {
   return {
     ...actual,
     executeSandboxedBash: executeSandboxedBashMock,
-    executeFullAccessSandboxedBash: executeFullAccessSandboxedBashMock,
+    executeUnsandboxedBash: executeUnsandboxedBashMock,
   };
 });
 
@@ -115,20 +120,58 @@ async function waitForApprovalRequested(
   }
 }
 
+async function waitForApprovalRequestCount(
+  events: Array<{ type: string; approvalId?: string }>,
+  count: number,
+): Promise<string[]> {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const approvalIds = events
+      .filter((event) => event.type === "approval_requested")
+      .map((event) => event.approvalId)
+      .filter((approvalId): approvalId is string => approvalId != null);
+    if (approvalIds.length >= count) {
+      return approvalIds;
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  throw new Error(`Timed out waiting for ${count} approval request(s)`);
+}
+
 describe("agent loop bash approval flow", () => {
   let handle: TestDatabaseHandle | null = null;
 
   beforeEach(() => {
+    mockProcessPlatform("linux");
     executeSandboxedBashMock.mockReset();
-    executeFullAccessSandboxedBashMock.mockReset();
+    executeUnsandboxedBashMock.mockReset();
   });
 
   afterEach(async () => {
+    restoreProcessPlatform();
     if (handle != null) {
       await destroyTestDatabase(handle);
       handle = null;
     }
   });
+
+  function mockProcessPlatform(platform: NodeJS.Platform): void {
+    Object.defineProperty(process, "platform", {
+      value: platform,
+      configurable: true,
+      enumerable: originalProcessPlatformDescriptor?.enumerable ?? true,
+    });
+  }
+
+  function restoreProcessPlatform(): void {
+    if (originalProcessPlatformDescriptor == null) {
+      return;
+    }
+
+    Object.defineProperty(process, "platform", originalProcessPlatformDescriptor);
+  }
 
   test("pauses and resumes the same bash tool call after one-shot full-access approval", async () => {
     handle = await createTestDatabase(import.meta.url);
@@ -191,6 +234,24 @@ describe("agent loop bash approval flow", () => {
           });
         }
 
+        if (modelTurnCount === 3) {
+          return makeAssistantResult({
+            stopReason: "toolUse",
+            content: [
+              {
+                type: "toolCall",
+                id: "tool_3",
+                name: "bash",
+                arguments: {
+                  command: "echo hi > notes.txt",
+                  sandboxMode: "full_access",
+                  justification: "Need to write the requested note.",
+                },
+              },
+            ],
+          });
+        }
+
         return makeAssistantResult({
           content: [{ type: "text", text: "done" }],
         });
@@ -223,7 +284,7 @@ describe("agent loop bash approval flow", () => {
         },
       }),
     );
-    executeFullAccessSandboxedBashMock.mockResolvedValueOnce({
+    executeUnsandboxedBashMock.mockResolvedValueOnce({
       command: "echo hi > notes.txt",
       cwd: "/tmp",
       timeoutMs: 10_000,
@@ -267,7 +328,7 @@ describe("agent loop bash approval flow", () => {
     const result = await runPromise;
 
     expect(executeSandboxedBashMock).toHaveBeenCalledTimes(1);
-    expect(executeFullAccessSandboxedBashMock).toHaveBeenCalledTimes(1);
+    expect(executeUnsandboxedBashMock).toHaveBeenCalledTimes(1);
     expect(result.events.some((event) => event.type === "approval_requested")).toBe(true);
     expect(
       result.events.some(
@@ -276,7 +337,7 @@ describe("agent loop bash approval flow", () => {
     ).toBe(true);
 
     const rows = messagesRepo.listBySession("sess_1");
-    expect(rows).toHaveLength(6);
+    expect(rows).toHaveLength(8);
     expect(JSON.parse(rows[2]?.payloadJson ?? "{}")).toMatchObject({
       toolCallId: "tool_1",
       toolName: "bash",
@@ -297,6 +358,23 @@ describe("agent loop bash approval flow", () => {
     expect(JSON.parse(rows[4]?.payloadJson ?? "{}")).toMatchObject({
       toolCallId: "tool_2",
       toolName: "bash",
+      isError: true,
+      details: {
+        code: "bash_full_access_missing_prefix",
+      },
+    });
+    expect(JSON.parse(rows[5]?.payloadJson ?? "{}")).toMatchObject({
+      content: [
+        {
+          type: "toolCall",
+          id: "tool_3",
+          name: "bash",
+        },
+      ],
+    });
+    expect(JSON.parse(rows[6]?.payloadJson ?? "{}")).toMatchObject({
+      toolCallId: "tool_3",
+      toolName: "bash",
       isError: false,
       content: expect.arrayContaining([
         {
@@ -307,7 +385,7 @@ describe("agent loop bash approval flow", () => {
     });
   });
 
-  test("explains when the retried bash call hits a new permission boundary", async () => {
+  test("clears one-shot bash approval before subsequent tool calls", async () => {
     handle = await createTestDatabase(import.meta.url);
     seedConversationAndAgentFixture(handle);
 
@@ -326,7 +404,7 @@ describe("agent loop bash approval flow", () => {
       sessionId: "sess_1",
       seq: 1,
       role: "user",
-      payloadJson: '{"content":"write the note"}',
+      payloadJson: '{"content":"open and wait"}',
       createdAt: new Date("2026-03-22T00:00:01.000Z"),
     });
 
@@ -343,7 +421,19 @@ describe("agent loop bash approval flow", () => {
                 id: "tool_1",
                 name: "bash",
                 arguments: {
-                  command: "cat /tmp/one && cat /tmp/two",
+                  command: "agent-browser open https://example.com",
+                  sandboxMode: "full_access",
+                  justification: "Open the page for inspection.",
+                },
+              },
+              {
+                type: "toolCall",
+                id: "tool_1",
+                name: "bash",
+                arguments: {
+                  command: "agent-browser wait 5000",
+                  sandboxMode: "full_access",
+                  justification: "Wait for the page to finish loading.",
                 },
               },
             ],
@@ -356,12 +446,22 @@ describe("agent loop bash approval flow", () => {
             content: [
               {
                 type: "toolCall",
-                id: "tool_2",
+                id: "tool_3",
                 name: "bash",
                 arguments: {
-                  command: "cat /tmp/one && cat /tmp/two",
+                  command: "agent-browser open https://example.com",
                   sandboxMode: "full_access",
-                  justification: "Need to read the requested files.",
+                  justification: "Open the page for inspection.",
+                },
+              },
+              {
+                type: "toolCall",
+                id: "tool_4",
+                name: "bash",
+                arguments: {
+                  command: "agent-browser wait 5000",
+                  sandboxMode: "full_access",
+                  justification: "Wait for the page to finish loading.",
                 },
               },
             ],
@@ -374,58 +474,15 @@ describe("agent loop bash approval flow", () => {
       },
     };
 
-    executeSandboxedBashMock.mockRejectedValueOnce(
-      toolRecoverableError("Read access is missing for /tmp/one", {
-        code: "permission_denied",
-        requestable: true,
-        failedToolCallId: "tool_1",
-        summary: "Read access is missing for /tmp/one",
-        guidance:
-          'Decide whether this bash failure is really a shell-execution problem or whether the task should use structured tools plus request_permissions instead.\nIf the real need is access to business files or directories, prefer structured tools plus request_permissions.\nIf the real need is broader shell execution, command-supporting files, config, metadata, or other execution-layer dependencies, rerun bash with sandboxMode="full_access".\nA full-access bash retry must include justification.\nIf you expect repeated use of the same simple command family, consider adding prefix so the user does not need to re-approve similar bash calls.\nDo not use prefix for compound shell commands.\nIf full access is not necessary, do not request escalation.',
-        entries: [
-          {
-            resource: "filesystem",
-            path: "/tmp/one",
-            scope: "exact",
-            access: "read",
-          },
-        ],
-        bashContext: {
-          command: "cat /tmp/one && cat /tmp/two",
-          cwd: "/tmp",
-          exitCode: 1,
-          signal: null,
-          stdout: "",
-          stderr: "permission denied",
-        },
-      }),
-    );
-    executeFullAccessSandboxedBashMock.mockRejectedValueOnce(
-      toolRecoverableError("Read access is missing for /tmp/two", {
-        code: "permission_denied",
-        requestable: true,
-        failedToolCallId: "tool_2",
-        summary: "Read access is missing for /tmp/two",
-        guidance:
-          'Decide whether this bash failure is really a shell-execution problem or whether the task should use structured tools plus request_permissions instead.\nIf the real need is access to business files or directories, prefer structured tools plus request_permissions.\nIf the real need is broader shell execution, command-supporting files, config, metadata, or other execution-layer dependencies, rerun bash with sandboxMode="full_access".\nA full-access bash retry must include justification.\nIf you expect repeated use of the same simple command family, consider adding prefix so the user does not need to re-approve similar bash calls.\nDo not use prefix for compound shell commands.\nIf full access is not necessary, do not request escalation.',
-        entries: [
-          {
-            resource: "filesystem",
-            path: "/tmp/two",
-            scope: "exact",
-            access: "read",
-          },
-        ],
-        bashContext: {
-          command: "cat /tmp/one && cat /tmp/two",
-          cwd: "/tmp",
-          exitCode: 1,
-          signal: null,
-          stdout: "",
-          stderr: "permission denied",
-        },
-      }),
-    );
+    executeUnsandboxedBashMock.mockImplementation(async (input: ExecuteUnsandboxedBashInput) => ({
+      command: input.command,
+      cwd: input.cwd,
+      timeoutMs: input.timeoutMs,
+      stdout: "ok\n",
+      stderr: "",
+      exitCode: 0,
+      signal: null,
+    }));
 
     const tools = new ToolRegistry([createBashTool()]);
     const emittedEvents: Array<{ type: string; approvalId?: string; decision?: string }> = [];
@@ -445,7 +502,166 @@ describe("agent loop bash approval flow", () => {
     });
 
     const runPromise = loop.run({ sessionId: "sess_1", scenario: "chat" });
-    const approvalId = Number(await waitForApprovalRequested(emittedEvents));
+    const firstApprovalId = Number((await waitForApprovalRequestCount(emittedEvents, 1))[0]);
+
+    expect(
+      loop.submitApprovalResponse({
+        approvalId: firstApprovalId,
+        decision: "approve",
+        actor: "user",
+        rawInput: "approve",
+        grantedBy: "user",
+        expiresAt: null,
+      }),
+    ).toBe(true);
+
+    const secondApprovalId = Number((await waitForApprovalRequestCount(emittedEvents, 2))[1]);
+    expect(executeUnsandboxedBashMock).toHaveBeenCalledTimes(1);
+
+    expect(
+      loop.submitApprovalResponse({
+        approvalId: secondApprovalId,
+        decision: "approve",
+        actor: "user",
+        rawInput: "approve",
+        grantedBy: "user",
+        expiresAt: null,
+      }),
+    ).toBe(true);
+
+    await runPromise;
+
+    expect(executeUnsandboxedBashMock).toHaveBeenCalledTimes(2);
+    expect(executeUnsandboxedBashMock.mock.calls.map((call) => call[0].command)).toEqual([
+      "agent-browser open https://example.com",
+      "agent-browser wait 5000",
+    ]);
+    expect(emittedEvents.filter((event) => event.type === "approval_requested")).toHaveLength(2);
+  });
+
+  test("does not expose consumed one-shot bash approval to the following tool", async () => {
+    handle = await createTestDatabase(import.meta.url);
+    seedConversationAndAgentFixture(handle);
+
+    const sessionsRepo = new SessionsRepo(handle.storage.db);
+    const messagesRepo = new MessagesRepo(handle.storage.db);
+    sessionsRepo.create({
+      id: "sess_1",
+      conversationId: "conv_1",
+      branchId: "branch_1",
+      ownerAgentId: "agent_1",
+      purpose: "chat",
+      createdAt: new Date("2026-03-22T00:00:00.000Z"),
+    });
+    messagesRepo.append({
+      id: "msg_user",
+      sessionId: "sess_1",
+      seq: 1,
+      role: "user",
+      payloadJson: '{"content":"open then inspect"}',
+      createdAt: new Date("2026-03-22T00:00:01.000Z"),
+    });
+
+    let modelTurnCount = 0;
+    const runner: AgentModelRunner = {
+      async runTurn() {
+        modelTurnCount += 1;
+        if (modelTurnCount === 1) {
+          return makeAssistantResult({
+            stopReason: "toolUse",
+            content: [
+              {
+                type: "toolCall",
+                id: "tool_1",
+                name: "bash",
+                arguments: {
+                  command: "agent-browser open https://example.com",
+                  sandboxMode: "full_access",
+                  justification: "Open the page for inspection.",
+                },
+              },
+              {
+                type: "toolCall",
+                id: "tool_2",
+                name: "inspect_approval_state",
+                arguments: {},
+              },
+            ],
+          });
+        }
+
+        if (modelTurnCount === 2) {
+          return makeAssistantResult({
+            stopReason: "toolUse",
+            content: [
+              {
+                type: "toolCall",
+                id: "tool_3",
+                name: "bash",
+                arguments: {
+                  command: "agent-browser open https://example.com",
+                  sandboxMode: "full_access",
+                  justification: "Open the page for inspection.",
+                },
+              },
+              {
+                type: "toolCall",
+                id: "tool_4",
+                name: "inspect_approval_state",
+                arguments: {},
+              },
+            ],
+          });
+        }
+
+        return makeAssistantResult({
+          content: [{ type: "text", text: "done" }],
+        });
+      },
+    };
+
+    executeUnsandboxedBashMock.mockResolvedValueOnce({
+      command: "agent-browser open https://example.com",
+      cwd: "/tmp",
+      timeoutMs: 10_000,
+      stdout: "ok\n",
+      stderr: "",
+      exitCode: 0,
+      signal: null,
+    });
+
+    let followingToolSawOneShotApproval = false;
+    const tools = new ToolRegistry([
+      createBashTool(),
+      defineTool({
+        name: "inspect_approval_state",
+        description: "Inspects approval state propagation",
+        inputSchema: Type.Object({}, { additionalProperties: false }),
+        execute(context) {
+          followingToolSawOneShotApproval =
+            context.approvalState?.bashFullAccess?.approved === true;
+          return textToolResult("ok");
+        },
+      }),
+    ]);
+    const emittedEvents: Array<{ type: string; approvalId?: string; decision?: string }> = [];
+    const loop = new AgentLoop({
+      sessions: new AgentSessionService(sessionsRepo, messagesRepo),
+      messages: messagesRepo,
+      models: new ProviderRegistry(createModelConfig()),
+      tools,
+      cancel: new SessionRunAbortRegistry(),
+      modelRunner: runner,
+      storage: handle.storage.db,
+      securityConfig: DEFAULT_CONFIG.security,
+      compaction: DEFAULT_CONFIG.compaction,
+      emitEvent(event) {
+        emittedEvents.push(event);
+      },
+    });
+
+    const runPromise = loop.run({ sessionId: "sess_1", scenario: "chat" });
+    const approvalId = Number((await waitForApprovalRequestCount(emittedEvents, 1))[0]);
 
     expect(
       loop.submitApprovalResponse({
@@ -460,17 +676,6 @@ describe("agent loop bash approval flow", () => {
 
     await runPromise;
 
-    const rows = messagesRepo.listBySession("sess_1");
-    expect(JSON.parse(rows[4]?.payloadJson ?? "{}")).toMatchObject({
-      toolCallId: "tool_2",
-      toolName: "bash",
-      isError: true,
-      content: expect.arrayContaining([
-        {
-          type: "text",
-          text: expect.stringContaining("<permission_block>"),
-        },
-      ]),
-    });
+    expect(followingToolSawOneShotApproval).toBe(false);
   });
 });

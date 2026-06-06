@@ -3,8 +3,10 @@ import { Errors } from "@sinclair/typebox/errors";
 import { Check, Clone, Default } from "@sinclair/typebox/value";
 import type { SecurityConfig } from "@/src/config/schema.js";
 import type { RunLiveObservabilitySnapshot } from "@/src/runtime/run-observability.js";
+import type { RuntimeShellInfo } from "@/src/runtime/shell-info.js";
 import type { PermissionScope } from "@/src/security/scope.js";
 import type { StorageDb } from "@/src/storage/db/client.js";
+import type { ToolInputSchema } from "@/src/tools/core/schema.js";
 
 export type ToolContentBlock =
   | {
@@ -34,8 +36,10 @@ export interface ToolExecutionContext {
   systemDatabasePath?: string;
   abortSignal?: AbortSignal;
   toolCallId?: string;
+  taskRunId?: string;
   approvalState?: ToolExecutionApprovalState;
   runtimeControl?: ToolRuntimeControl;
+  shellInfo?: RuntimeShellInfo | null;
 }
 
 export interface ToolRuntimeControl {
@@ -86,6 +90,8 @@ export interface ToolRuntimeControl {
   runCronJobNow?(input: { jobId: string }): Promise<{
     accepted: boolean;
     cronJobId: string;
+    taskRunId: string;
+    executionSessionId: string;
   }>;
   startBackgroundTask?(input: {
     sourceSessionId: string;
@@ -114,6 +120,19 @@ export interface ToolRuntimeControl {
     returnToLabel: string;
   }>;
   suppressBackgroundTaskCompletionNotice?(input: { taskRunId: string }): void;
+  sendAttachment?(input: {
+    sourceSessionId: string;
+    conversationId: string;
+    branchId: string;
+    runId?: string | null;
+    taskRunId?: string | null;
+    attachmentPath: string;
+    displayPath: string;
+    type: "image" | "pdf" | "word" | "spreadsheet" | "presentation" | "html" | "file";
+  }): Promise<{
+    accepted: true;
+    eventId: string;
+  }>;
 }
 
 export interface ToolExecutionApprovalState {
@@ -124,13 +143,23 @@ export interface ToolExecutionApprovalState {
     approved: true;
     mode: "one_shot";
     approvalId: number;
+    toolCallId?: string;
   };
   ephemeralPermissionScopes?: PermissionScope[];
+}
+
+export interface ToolSourceMetadata {
+  kind: "builtin" | "mcp" | "custom" | "test" | string;
+  id: string;
+  displayName?: string;
+  diagnosticsName?: string;
 }
 
 export interface ToolDefinition<TArgs = unknown, TDetails = unknown> {
   name: string;
   description: string;
+  source?: ToolSourceMetadata;
+  inputSchemaSpec?: ToolInputSchema<TArgs>;
   inputSchema?: TSchema;
   getInvocationTimeoutMs?(context: ToolExecutionContext, args: TArgs): number;
   getResultMaxChars?(context: ToolExecutionContext, args: TArgs): number;
