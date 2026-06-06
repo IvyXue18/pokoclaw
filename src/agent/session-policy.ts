@@ -31,6 +31,10 @@ export function isToolAllowedForSession(input: {
     return input.purpose === "chat" && input.agentKind === "main";
   }
 
+  if (input.toolName === "handoff_to_agent") {
+    return input.purpose === "chat" && (input.agentKind === "main" || input.agentKind === "sub");
+  }
+
   if (input.toolName === "schedule_task") {
     return input.purpose === "chat" && (input.agentKind === "main" || input.agentKind === "sub");
   }

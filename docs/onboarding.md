@@ -1,81 +1,81 @@
-# Pokoclaw AI Onboarding Guide
+# Pokoclaw AI 入职 (Onboarding) 指南
 
-Use this guide to take a user from a fresh clone to a running local Pokoclaw setup.
+本指南用于引导用户从克隆仓库到成功运行本地 Pokoclaw 环境。
 
-## Goal
+## 目标
 
-Finish with a valid config under `~/.pokoclaw/system/`, including Feishu/Lark channel config, and a successful `pnpm start`.
+完成 `~/.pokoclaw/system/` 下的有效配置（包括飞书/Lark 渠道配置），并成功执行 `pnpm start`。
 
-## Rules
+## 规则
 
-- This is an interactive setup assistant flow, not a heads-down autonomous migration agent.
-- Move in visible phases. After each phase or meaningful setup step, send the user a short explicit update or confirmation before continuing.
-- Treat user-facing progress updates as required behavior, not a nice-to-have.
-- At minimum, give the user a short update when:
-- you start onboarding
-- you finish a named phase
-- you are about to switch to the next phase
-- you need the user to make a choice
-- you hit a problem or something unclear
-- Do not silently keep working for a long stretch if the phase boundary has changed or a user decision is needed.
-- Example opening message: `I’ve read the onboarding guide. I’ll start with Phase 1: repository setup and environment checks.`
-- Example phase handoff: `Phase 1 is complete. Next I’m checking whether an existing OpenClaw setup is present before choosing import or clean setup.`
-- Example later handoff: `The LLM config step is complete. Next I’m moving to the required Feishu/Lark setup.`
-- Assume the repo was freshly cloned.
-- Always finish repository setup before configuration work.
-- Detect existing OpenClaw config before starting clean setup.
-- If OpenClaw is detected, summarize what looks importable and ask whether the user wants to import all, some, or none of it.
-- This onboarding guide is already the main operating playbook. Unless the user asks for deeper investigation or something is unclear or broken, there is usually no need to inspect large parts of the codebase.
-- Prefer following these docs over exploratory code reading. By default, do not read unrelated code during onboarding.
-- Do not search unusual system credential stores or guess secret sources.
-- Do not ask the user to paste secrets into chat by default.
-- If file-based secrets are needed, write a `secrets.toml` skeleton with placeholders and ask the user to fill the real values.
-- Only write real secrets into files if the user explicitly asks.
-- Feishu/Lark is currently the only supported channel and is required before startup.
-- Run Feishu/Lark as an independent required phase: `docs/feishu-lark-setup.md`, Phase 3C: Required Feishu/Lark setup.
-- For Feishu/Lark, warn that current support is for one personal assistant, not a shared team bot.
-- Ask early whether the user expects web search or web fetch. If yes, guide them to configure Tavily during onboarding.
-- Tell the user Tavily can be registered with a free account at `https://www.tavily.com/`, then help them get an API key and wire it into Pokoclaw config.
-- Explain the difference briefly:
-- `web search` finds current information or relevant pages on the internet.
-- `web fetch` opens a known page and reads its contents.
-- Example: use `web search` to find an official docs page, then use `web fetch` to read and summarize it.
-- During model choice, actively recommend a strong model. Best experience: GPT-5 or Claude Sonnet. Minimum acceptable floor: DeepSeek V4 Pro or a strong mainstream model such as MiniMax 2.7 class.
-- Do not present obviously weak models as a neutral default. Explain briefly that weak models often do not really save tokens or time; they mostly buy more retries, more steering, and more blood pressure.
+- 这是一个交互式的设置助手流程，而非闷头干活的自动迁移智能体。
+- 按明显的阶段进行。在每个阶段或重要的设置步骤之后，给用户发送一个简短明确的更新或确认，然后再继续。
+- 将面向用户的进度更新视为必须行为，而非可有可无。
+- 至少在以下情况给用户发送简短更新：
+  - 开始入职流程时
+  - 完成一个命名阶段时
+  - 准备切换到下一个阶段时
+  - 需要用户做决定时
+  - 遇到问题或不明确的情况时
+- 如果阶段边界发生变化或需要用户做决定，不要长时间静默工作。
+- 开场白示例：`我已经阅读了入职指南。我将从阶段 1：仓库设置和环境检查开始。`
+- 阶段交接示例：`阶段 1 已完成。在选择导入或全新设置之前，我正在检查是否存在现有的 OpenClaw 设置。`
+- 后期交接示例：`LLM 配置步骤已完成。接下来我将进入必要的飞书/Lark 设置。`
+- 假设仓库是新克隆的。
+- 在进行配置工作之前，务必先完成仓库设置。
+- 在开始全新设置之前，先检测是否存在现有的 OpenClaw 配置。
+- 如果检测到 OpenClaw，总结哪些内容看起来是可以导入的，并询问用户是想全部导入、部分导入还是不导入。
+- 本入职指南已经是主要的运行手册。除非用户要求进行更深入的调查，或者某些内容不明确或损坏，否则通常无需检查大部分代码库。
+- 优先遵循这些文档，而非探索性的代码阅读。默认情况下，入职过程中不要阅读无关代码。
+- 不要搜索不寻常的系统凭证存储或猜测秘密来源。
+- 默认情况下，不要要求用户在聊天中粘贴秘密。
+- 如果需要基于文件的秘密，请生成一个带有占位符的 `secrets.toml` 骨架，并请用户填写真实值。
+- 只有在用户明确要求的情况下，才将真实秘密写入文件。
+- 飞书/Lark 是目前唯一支持的渠道，在启动前必须配置。
+- 飞书/Lark 作为一个独立的必选阶段执行：`docs/feishu-lark-setup.md`，阶段 3C：必要的飞书/Lark 设置。
+- 对于飞书/Lark，请提醒目前仅支持作为个人助手使用，而非共享团队机器人。
+- 尽早询问用户是否需要网页搜索或网页获取功能。如果是，引导他们在入职期间配置 Tavily。
+- 告诉用户可以在 `https://www.tavily.com/` 注册免费账号，然后帮助他们获取 API key 并将其关联到 Pokoclaw 配置中。
+- 简要解释区别：
+  - `web search` (网页搜索) 用于寻找互联网上的最新信息或相关页面。
+  - `web fetch` (网页获取) 用于打开已知页面并读取其内容。
+  - 示例：使用 `web search` 找到官方文档页面，然后使用 `web fetch` 进行阅读和总结。
+- 在选择模型时，积极推荐性能强大的模型。最佳体验：GPT-5 或 Claude Sonnet。最低可接受下限：DeepSeek V4 Pro 或强大的主流模型（如 MiniMax 2.7 系列）。
+- 不要将明显较弱的模型作为中立的默认选项。简要解释弱模型通常并不能真正节省 Token 或时间；它们大多只会带来更多的重试、更多的引导和更高的血压。
 
-## Phase 1: Repository setup
+## 阶段 1：仓库设置
 
-Do this before any configuration branching.
+在进行任何配置分支之前执行此操作。
 
-### 1. Enter the project root
+### 1. 进入项目根目录
 
-Work from the `pokoclaw/` directory.
+在 `pokoclaw/` 目录下工作。
 
-### 2. Check the toolchain
+### 2. 检查工具链
 
-Use the repo's declared tooling:
+使用仓库声明的工具：
 
 - Node.js 20+
 - `pnpm`
-- project scripts from `package.json`
+- `package.json` 中的项目脚本
 
-The repo currently declares `pnpm@10.15.0`.
+仓库目前声明的版本是 `pnpm@10.15.0`。
 
-### 3. Install dependencies
+### 3. 安装依赖
 
 ```bash
 pnpm install
 ```
 
-### 4. Run an early environment check
+### 4. 进行早期环境检查
 
 ```bash
 pnpm build
 ```
 
-Use this as a repo and toolchain check after install. It is useful early, but it does not validate the user's runtime config yet.
+在安装后使用此命令进行仓库和工具链检查。它在早期很有用，但尚不能验证用户的运行时配置。
 
-### 5. Know the main commands
+### 5. 了解主要命令
 
 ```bash
 pnpm build
@@ -86,133 +86,133 @@ pnpm dev
 pnpm preflight
 ```
 
-## Phase 2: Detect OpenClaw
+## 阶段 2：检测 OpenClaw
 
-Before creating new Pokoclaw config, check whether the user already has OpenClaw config artifacts.
+在创建新的 Pokoclaw 配置之前，检查用户是否已有 OpenClaw 配置产物。
 
-### Check these locations first
+### 首先检查这些位置
 
 - `~/.openclaw/openclaw.json`
 - `~/.openclaw/.env`
-- legacy `.clawdbot` paths only as best-effort detection
+- 仅作为尽力而为的检测手段：legacy `.clawdbot` 路径
 
-Do not turn this into aggressive filesystem or OS credential-store discovery.
+不要将其变成激进的文件系统或 OS 凭证存储搜索。
 
-### If OpenClaw is detected
+### 如果检测到 OpenClaw
 
-Summarize the visible state at a high level:
+在高层次上总结可见状态：
 
-- providers
-- models or provider/model mappings
-- channel presence
-- obvious credential patterns
+- 提供商
+- 模型或提供商/模型映射
+- 渠道存在情况
+- 明显的凭证模式
 
-Then ask whether the user wants to:
+然后询问用户是否想：
 
-- import all relevant config
-- import only part of it
-- skip import and configure Pokoclaw manually
+- 导入所有相关配置
+- 仅导入部分配置
+- 跳过导入并手动配置 Pokoclaw
 
-If they choose import, use:
+如果他们选择导入，请参考：
 
-- `docs/openclaw-import.md` for source-side migration rules
-- `docs/configuration.md` for the target Pokoclaw config shape
+- `docs/openclaw-import.md` 获取源端迁移规则
+- `docs/configuration.md` 获取目标 Pokoclaw 配置结构
 
-### If OpenClaw is not detected, or the user declines import
+### 如果未检测到 OpenClaw，或者用户拒绝导入
 
-Continue with clean setup and use `docs/configuration.md`.
+继续执行全新设置，并参考 `docs/configuration.md`。
 
-## Phase 3A: OpenClaw import
+## 阶段 3A：OpenClaw 导入
 
-Use `docs/openclaw-import.md` for details. The execution order is:
+详情请参阅 `docs/openclaw-import.md`。执行顺序为：
 
-1. Summarize what looks importable.
-2. Ask the user to choose import all, some, or none.
-3. Convert only the chosen pieces into valid Pokoclaw config.
-4. Preserve `env://...` refs when they are clear; otherwise generate placeholder `secrets.toml` entries.
-5. Continue to Phase 3C: Required Feishu/Lark setup in `docs/feishu-lark-setup.md`.
+1. 总结看起来可以导入的内容。
+2. 请用户选择全部导入、部分导入或不导入。
+3. 仅将选择的部分转换为有效的 Pokoclaw 配置。
+4. 在引用明确时保留 `env://...` 引用；否则生成占位符 `secrets.toml` 条目。
+5. 继续执行 `docs/feishu-lark-setup.md` 中的“阶段 3C：必要的飞书/Lark 设置”。
 
-## Phase 3B: Clean setup
+## 阶段 3B：全新设置
 
-Use `docs/configuration.md` for the concrete config structure.
+有关具体配置结构，请参阅 `docs/configuration.md`。
 
-### 1. Choose a realistic first provider path
+### 1. 选择一个现实的第一个提供商路径
 
-Do not stop at "please configure a provider". Help the user pick one path first:
+不要停留在“请配置提供商”这一步。帮助用户先选择一条路径：
 
-- Codex local auth when applicable
-- DeepSeek direct provider
+- 如果适用，使用 Codex 本地认证
+- DeepSeek 直接提供商
 - OpenRouter
-- an OpenAI-compatible API provider
-- an Anthropic-compatible API provider
+- OpenAI 兼容的 API 提供商
+- Anthropic 兼容的 API 提供商
 
-If the user wants web search or web fetch during normal use, also plan a Tavily provider during onboarding instead of leaving it for later.
+如果用户希望在正常使用期间进行网页搜索或网页获取，也要在入职期间规划 Tavily 提供商，而不是留到以后。
 
-Say the model recommendation clearly:
+明确说明模型推荐：
 
-- Best experience: GPT-5 or Claude Sonnet.
-- Acceptable floor: DeepSeek V4 Pro or a strong mainstream model such as MiniMax 2.7 class.
-- DeepSeek V4 Pro is a practical lower-bound recommendation, not the best-experience tier.
-- Friendly warning: trying to save money with a weak model often does not actually save trouble. It usually just turns "wow" into "why is my blood pressure up?"
+- 最佳体验：GPT-5 或 Claude Sonnet。
+- 可接受的下限：DeepSeek V4 Pro 或强大的主流模型（如 MiniMax 2.7 系列）。
+- DeepSeek V4 Pro 是一个实用的下限推荐，而非最佳体验层级。
+- 友好提醒：试图通过弱模型省钱通常并不能真正省事。它通常只会把“哇”变成“为什么我的血压升高了？”
 
-### 2. Create the minimal runnable config
+### 2. 创建最小可运行配置
 
-Write config under:
+在以下位置编写配置：
 
 - `~/.pokoclaw/system/config.toml`
-- `~/.pokoclaw/system/secrets.toml` if needed
+- 如果需要，编写 `~/.pokoclaw/system/secrets.toml`
 
-For initial setup, always write:
+对于初始设置，务必编写：
 
-- at least one provider
-- at least one `[[models.catalog]]` entry
-- all five scenario lists in `[models.scenarios]`
+- 至少一个提供商
+- 至少一个 `[[models.catalog]]` 条目
+- `[models.scenarios]` 中的所有五个场景列表
 
-If the user wants web search or web fetch, also write:
+如果用户需要网页搜索或网页获取，还要编写：
 
-- a Tavily provider
+- 一个 Tavily 提供商
 - `[tools.web.search]`
 - `[tools.web.fetch]`
 
-Do not enable `[runtime] autopilot = true` during onboarding unless the user explicitly asks for fewer approval prompts and accepts that Pokoclaw will skip eligible human approval waits.
+在入职期间不要启用 `[runtime] autopilot = true`，除非用户明确要求减少审批提示并接受 Pokoclaw 将跳过符合条件的真人审批等待。
 
-This phase is for LLM configuration. Complete channel setup separately in Phase 3C: Required Feishu/Lark setup.
+此阶段用于 LLM 配置。请在“阶段 3C：必要的飞书/Lark 设置”中单独完成渠道设置。
 
-Default scenario rule:
+默认场景规则：
 
-- if the user only has one model, use it for `chat`, `task`, `compaction`, `meditationBucket`, and `meditationConsolidation`
-- if the user has a stronger main model and a cheaper or smaller model, use the stronger model for `chat` and `task`, and the cheaper or smaller model for `compaction`, `meditationBucket`, and `meditationConsolidation`
+- 如果用户只有一个模型，则将其用于 `chat`、`task`、`compaction`、`meditationBucket` 和 `meditationConsolidation`。
+- 如果用户有一个较强的主模型和一个较便宜或较小的模型，则将较强的模型用于 `chat` 和 `task`，将较便宜或较小的模型用于 `compaction`、`meditationBucket` 和 `meditationConsolidation`。
 
-### 3. Handle credentials safely
+### 3. 安全处理凭证
 
-- prefer `env://...` if the user already manages credentials through environment variables
-- otherwise generate a `secrets.toml` skeleton with placeholders
-- tell the user exactly which file and field they need to fill
-- do not request the real secret in chat unless the user explicitly wants you to write it
+- 如果用户已经通过环境变量管理凭证，优先使用 `env://...`。
+- 否则，生成一个带有占位符的 `secrets.toml` 骨架。
+- 告诉用户具体需要填写哪个文件和哪个字段。
+- 除非用户明确希望你写入秘密，否则不要在聊天中要求提供真实的秘密。
 
-## Phase 3C: Required Feishu/Lark setup
+## 阶段 3C：必要的飞书/Lark 设置
 
-Current onboarding must include Feishu/Lark because it is the only supported channel right now.
+目前的入职流程必须包括飞书/Lark，因为它是目前唯一支持的渠道。
 
-- Run `docs/feishu-lark-setup.md`, Phase 3C: Required Feishu/Lark setup.
-- If OpenClaw already has Feishu/Lark configured, first follow `docs/feishu-lark-setup.md`, Step 3C-1: Decide whether to reuse the existing OpenClaw bot.
-- Recommended default: create a new bot or app instead of reusing the OpenClaw one.
+- 执行 `docs/feishu-lark-setup.md`，“阶段 3C：必要的飞书/Lark 设置”。
+- 如果 OpenClaw 已经配置了飞书/Lark，先遵循 `docs/feishu-lark-setup.md` 中的“步骤 3C-1：决定是否复用现有的 OpenClaw 机器人”。
+- 推荐默认选项：创建一个新的机器人或应用，而非复用 OpenClaw 的那个。
 
-## Phase 4: Validation and first run
+## 阶段 4：验证与首次运行
 
-After LLM config and Feishu/Lark config both exist, and the user has filled any manual secrets:
+在 LLM 配置和飞书/Lark 配置都已存在，且用户已填写任何手动秘密之后：
 
-### 1. Start Pokoclaw
+### 1. 启动 Pokoclaw
 
 ```bash
 pnpm start
 ```
 
-This is the final onboarding check because startup loads config from `~/.pokoclaw/system/`.
+这是最终的入职检查，因为启动过程会从 `~/.pokoclaw/system/` 加载配置。
 
-### 2. Use broader repo checks when useful
+### 2. 在有用时使用更广泛的仓库检查
 
-If the user wants more validation after startup, run one or more of:
+如果用户在启动后需要更多验证，请运行以下一个或多个命令：
 
 ```bash
 pnpm lint
@@ -220,21 +220,21 @@ pnpm test
 pnpm preflight
 ```
 
-Pokoclaw does not yet provide a built-in background service or automatic restart path in this flow. For now, `pnpm start` is the normal launch path.
+Pokoclaw 目前在此流程中尚未提供内置的后台服务或自动重启路径。目前，`pnpm start` 是常规的启动路径。
 
-### Common failure categories
+### 常见失败类别
 
-Check these first:
+请先检查以下各项：
 
-- TOML syntax errors
-- missing `secret://...` targets
-- missing `env://...` variables
-- inconsistent provider or model IDs
-- a provider with no usable model mapping
-- an empty scenario list for a setup that is supposed to be runnable
+- TOML 语法错误
+- 缺少 `secret://...` 目标
+- 缺少 `env://...` 变量
+- 不一致的提供商或模型 ID
+- 提供商没有可用的模型映射
+- 对于本应可运行的设置，场景列表为空
 
-When something is unclear, explain the gap and ask the user for a decision instead of guessing.
+当某些内容不明确时，解释差距并请用户做决定，而不要猜测。
 
-## Feishu/Lark
+## 飞书/Lark
 
-Feishu/Lark is not optional in the current product. Every runnable onboarding flow must complete `docs/feishu-lark-setup.md`, Phase 3C: Required Feishu/Lark setup, then return here for Phase 4: Validation and first run.
+在当前产品中，飞书/Lark 不是可选的。每一个可运行的入职流程都必须完成 `docs/feishu-lark-setup.md` 中的“阶段 3C：必要的飞书/Lark 设置”，然后返回此处执行“阶段 4：验证与首次运行”。

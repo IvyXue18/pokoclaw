@@ -6,6 +6,7 @@
  * Cross-session orchestration (task routing, channel rendering, etc.) is out of scope.
  */
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   approvalBelongsToActiveRound,
   parseApprovalResumeRunId,
@@ -122,6 +123,7 @@ const logger = createSubsystemLogger("agent-loop");
 const ASSISTANT_RESPONSE_LOG_PREVIEW_MAX_LENGTH = 144;
 const ASSISTANT_REASONING_LOG_PREVIEW_MAX_LENGTH = 144;
 const EMPTY_OUTPUT_LLM_RETRY_LIMIT = 1;
+const EMPTY_OUTPUT_LLM_RETRY_BACKOFF_MS = 200;
 const UNKNOWN_ASSISTANT_ERROR_USAGE: MessageUsage = {
   input: 0,
   output: 0,
@@ -301,6 +303,7 @@ export class AgentLoop {
   private createToolExecutionContext(input: {
     sessionId: string;
     conversationId: string;
+    runId: string;
     sessionPurpose?: string;
     ownerAgentId?: string | null;
     agentKind?: string | null;
@@ -343,6 +346,7 @@ export class AgentLoop {
     return {
       sessionId: input.sessionId,
       conversationId: input.conversationId,
+      runId: input.runId,
       ...(input.sessionPurpose === undefined ? {} : { sessionPurpose: input.sessionPurpose }),
       cwd: input.cwd ?? POKOCLAW_WORKSPACE_DIR,
       securityConfig: this.deps.securityConfig,
@@ -835,6 +839,7 @@ export class AgentLoop {
                 retryAttempt: emptyOutputRetryCount,
                 retryLimit: EMPTY_OUTPUT_LLM_RETRY_LIMIT,
               });
+              await waitForEmptyOutputRetryBackoff(handle.signal);
               continue;
             }
 
@@ -888,6 +893,7 @@ export class AgentLoop {
             retryAttempt: emptyOutputRetryCount,
             retryLimit: EMPTY_OUTPUT_LLM_RETRY_LIMIT,
           });
+          await waitForEmptyOutputRetryBackoff(handle.signal);
           continue;
         }
         // Some runners will stream deltas incrementally, others may only return
@@ -1503,6 +1509,7 @@ export class AgentLoop {
           this.createToolExecutionContext({
             sessionId: input.input.sessionId,
             conversationId: input.context.session.conversationId,
+            runId: input.runId,
             sessionPurpose: input.context.session.purpose,
             ownerAgentId: input.context.session.ownerAgentId,
             agentKind: input.ownerAgent?.kind ?? null,
@@ -1735,6 +1742,7 @@ export class AgentLoop {
         this.createToolExecutionContext({
           sessionId: input.input.input.sessionId,
           conversationId: input.input.context.session.conversationId,
+          runId: input.input.runId,
           ownerAgentId: input.input.context.session.ownerAgentId,
           agentKind: input.input.ownerAgent?.kind ?? null,
           signal: input.input.signal,
@@ -2127,6 +2135,10 @@ function getRetryableLlmFailureWithoutVisibleOutput(input: {
   }
 
   return input.error;
+}
+
+async function waitForEmptyOutputRetryBackoff(signal: AbortSignal): Promise<void> {
+  await delay(EMPTY_OUTPUT_LLM_RETRY_BACKOFF_MS, undefined, { signal });
 }
 
 function appendPartialStreamedAssistantMessageOnFailure(input: {

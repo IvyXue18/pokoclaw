@@ -1,241 +1,241 @@
-# Architecture
+# 架构设计
 
-Pokoclaw is a personal AI assistant. This document explains the key design decisions behind its technical architecture — aimed at developers who want to understand *why* it is built this way, not just *what* it does.
+Pokoclaw 是一个个人 AI 助手。本文档解释了其技术架构背后的关键设计决策——旨在帮助那些不仅想了解它*做了什么*，还想了解它*为什么*这样构建的开发者。
 
 ---
 
-**Pokoclaw is a system where the agent is not the control plane.**
+**在 Pokoclaw 中，智能体（Agent）不是控制平面。**
 
-## TL;DR
+## 摘要 (TL;DR)
 
-Pokoclaw is built around a **semantic event stream**. The Runtime emits structured events, Orchestration routes them across sessions and tasks, and Channel adapters render them into user-facing surfaces. The Main Agent stays responsive by delegating long-running work to SubAgents and TaskAgents. Trust boundaries are enforced by the host runtime, not by the model. State lives across `config.toml`, `secrets.toml`, SQLite, and editable Markdown memory layers.
+Pokoclaw 围绕**语义事件流**构建。运行时（Runtime）发出结构化事件，编排层（Orchestration）在会话和任务之间路由这些事件，渠道适配器（Channel adapters）将其渲染到面向用户的界面上。主智能体（Main Agent）通过将耗时任务委派给子智能体（SubAgents）和任务智能体（TaskAgents）来保持快速响应。信任边界由宿主运行时（Host Runtime）而非模型本身强制执行。状态分布在 `config.toml`、`secrets.toml`、SQLite 以及可编辑的 Markdown 记忆层中。
 
 ```
-User / Channel
+用户 / 渠道
       ↕
-Channel Adapter          ← renders events into platform UI
-      ↕                  ← platform actions / ingress commands
-Orchestration            ← session routing, task fork, context projection
-      ↕                  ← semantic event stream
-Runtime                  ← turn execution, tool calls, permission checks
+渠道适配器 (Channel Adapter)   ← 将事件渲染到平台 UI
+      ↕                         ← 平台动作 / 输入命令
+编排层 (Orchestration)         ← 会话路由、任务派生、上下文映射
+      ↕                         ← 语义事件流
+运行时 (Runtime)               ← 回合执行、工具调用、权限检查
       ↕
-Tools / Sandbox / Storage
+工具 / 沙箱 / 存储
 ```
 
 ---
 
-## 1. Three Layers, Not Two
+## 1. 三层架构，而非两层
 
-Many two-layer systems find that the channel adapter bleeds assumptions into the runtime — the event model inherits the shape of the first channel, and the permission model becomes channel-shaped. Adding a second channel means untangling both layers at once.
+许多双层系统发现，渠道适配器会将假设渗入到运行时中——事件模型继承了第一个渠道的形状，而权限模型也变得与渠道相关。添加第二个渠道意味着必须同时解耦这两层。
 
-Pokoclaw draws three lines instead of two:
+Pokoclaw 划分了三层：
 
-**Runtime** — pure agent logic. It produces semantic events only: `assistant_message_start`, `assistant_message_delta`, `assistant_message_end`, `tool_call_start`, `tool_call_end`, `compaction_start`, `compaction_end`, `approval_requested`, `approval_resolved`, `turn_start`, `turn_end`, `run_error`. It has no concept of a channel, a card, a patch, or a typing indicator.
+**运行时 (Runtime)** —— 纯粹的智能体逻辑。它仅产生语义事件：`assistant_message_start`、`assistant_message_delta`、`assistant_message_end`、`tool_call_start`、`tool_call_end`、`compaction_start`、`compaction_end`、`approval_requested`、`approval_resolved`、`turn_start`、`turn_end`、`run_error`。它没有渠道、卡片、补丁或输入状态的概念。
 
-**Orchestration** — session management, context projection, and background task dispatch. This layer decides *which* session receives *which* events, and forks sessions when cron or TaskAgents need to run in the background. It is channel-agnostic.
+**编排层 (Orchestration)** —— 会话管理、上下文映射和后台任务调度。这一层决定*哪个*会话接收*哪些*事件，并在定时任务或任务智能体需要后台运行时派生会话。它是渠道无关的。
 
-**Channel** — the adapter layer. It subscribes to runtime events and translates them into platform actions: streaming rendering, approval cards, typing indicators, patch updates. It maps user interactions back into ingress commands. The channel layer never mutates runtime state.
+**渠道层 (Channel)** —— 适配层。它订阅运行时事件并将其转化为平台动作：流式渲染、审批卡片、输入指示器、补丁更新。它将用户交互映射回输入命令。渠道层永远不会修改运行时状态。
 
-The contract between layers is the event stream, not shared state or shared assumptions. If you wanted to build a second channel adapter, you would only touch the channel layer. The runtime and orchestration layers would not change.
+各层之间的契约是事件流，而不是共享状态或共享假设。如果你想构建第二个渠道适配器，你只需要修改渠道层，运行时和编排层无需更改。
 
-**Runtime responsibilities:**
-- Executes a single agent run
-- Emits semantic events
-- Evaluates tool calls and permission boundaries
-- Has no knowledge of channel topology or session routing
+**运行时的职责：**
+- 执行单个智能体运行过程
+- 发出语义事件
+- 评估工具调用和权限边界
+- 不感知渠道拓扑或会话路由
 
-**Orchestration responsibilities:**
-- Owns session lifecycle
-- Routes events to sessions
-- Handles session fork
-- Schedules background execution
-- Does not generate agent output
+**编排层的职责：**
+- 拥有会话生命周期
+- 将事件路由到会话
+- 处理会话派生 (fork)
+- 调度后台执行
+- 不产生智能体输出
 
-**Channel responsibilities:**
-- Translates events into platform-native UI
-- Translates user actions into ingress commands
-- Never mutates runtime state
+**渠道层的职责：**
+- 将事件翻译为平台原生 UI
+- 将用户动作翻译为输入命令
+- 永远不修改运行时状态
 
-The event stream is the source of truth for execution, not derived logs. Every downstream consumer — channel rendering, logging, debugging, replay — subscribes to the same stream. There is no separate "execution record" that diverges from the event history.
+事件流是执行的唯一事实来源，而不是派生的日志。每一个下游消费者——渠道渲染、日志记录、调试、重放——都订阅同一个流。不存在与事件历史相背离的单独“执行记录”。
 
-**Trade-off:** Splitting the channel from the runtime means investing in an event protocol upfront, and debugging across layer boundaries adds a step. That cost is worth paying because it makes the channel replaceable, enables replay, and makes observability a structural property rather than a feature you bolt on later.
+**权衡：** 将渠道与运行时分离意味着需要预先在事件协议上投入精力，跨层调试也会增加步骤。这一成本是值得的，因为它使渠道可替换，支持重放，并使可观测性成为结构性属性，而非事后补丁。
 
 ---
 
-## 2. The Agent Is Never the Boss
+## 2. 智能体永远不是“老板”
 
-A core product property of Pokoclaw is that the Main Agent — the permanent entry point the user talks to — should always be responsive. This sounds obvious but has deep architectural consequences.
+Pokoclaw 的核心产品属性是：用户与之交谈的永久入口点——主智能体（Main Agent）——应始终保持响应。这听起来显而易显，但具有深远的架构影响。
 
-In a single-loop system, a heavy request blocks the main conversation loop. The agent is thinking, the user is waiting, and any new message either gets queued or interrupts a run that may not be safe to interrupt. The user experience degrades in proportion to the complexity of what they ask for.
+在单循环系统中，繁重的请求会阻塞主对话循环。智能体在思考，用户在等待，任何新消息要么被排队，要么中断一个可能不适合中断的运行过程。用户体验随着请求复杂度的增加而退化。
 
-The key architectural shift: in many AI assistant systems, the agent loop *is* the system — it owns execution, control flow, and context simultaneously. Pokoclaw separates these. The agent is not the control plane; the system is. The Orchestration layer owns routing, scheduling, and lifecycle. The Runtime executes. The Channel renders. The agent executes within the boundaries the system sets.
+关键的架构转变：在许多 AI 助手系统中，智能体循环*就是*系统——它同时拥有执行、控制流和上下文。Pokoclaw 将这些分离开来。智能体不是控制平面，系统才是。编排层拥有路由、调度和生命周期。运行时负责执行。渠道负责渲染。智能体在系统设置的边界内执行。
 
-Pokoclaw separates *responsiveness* from *capability* by giving the Main Agent two tools that other roles do not have: **delegation** and **deferred execution**.
+Pokoclaw 通过赋予主智能体两个其他角色所不具备的工具，将*响应能力*与*处理能力*分离开来：**委派 (Delegation)** 和 **延迟执行 (Deferred Execution)**。
 
-When the Main Agent receives a complex request, it can delegate to a **SubAgent** — a task-specific persistent agent that owns its own channel thread. SubAgents live in their own conversation context and accumulate their own memory. The Main Agent returns to listening immediately. A SubAgent gets its own thread so work is cleanly isolated, steering is unambiguous, the Main Agent's context stays clean, and it is easy to observe what is happening in each SubAgent separately.
+当主智能体收到复杂请求时，它可以委派给 **子智能体 (SubAgent)** —— 一个拥有独立渠道线程的任务特定持久智能体。子智能体生活在自己的对话上下文中并积累自己的记忆。主智能体立即恢复监听。子智能体获得自己的线程，以便工作被干净地隔离，引导目标明确，主智能体的上下文保持整洁，并且可以轻松地分别观察每个子智能体的情况。
 
-When a request is long-running or needs to happen without the user present, the Main Agent can spawn a **TaskAgent** — a background execution unit with no persistent channel thread. It runs to completion or to the next blocking decision, then surfaces results via task cards in the originating conversation. TaskAgents are destroyed when their task ends.
+当请求耗时较长或需要在用户不在场时发生时，主智能体可以启动一个 **任务智能体 (TaskAgent)** —— 一个没有持久渠道线程的后台执行单元。它运行直到完成或遇到下一个阻塞性决策，然后通过源对话中的任务卡片呈现结果。任务智能体在任务结束时被销毁。
 
-The three roles:
+三个角色：
 
-| Role | Lifespan | Channel | Persistent memory |
+| 角色 | 寿命 | 渠道 | 持久记忆 |
 |------|----------|---------|-------------------|
-| **Main Agent** | Permanent | 1v1 DM, always listening | Shared Layer 2 |
-| **SubAgent** | Until task area closed | Own group thread | Private Layer 3 |
-| **TaskAgent** | Until task completes | Via task cards | None. Run context comes from a forked session snapshot |
+| **主智能体 (Main Agent)** | 永久 | 1v1 私聊，始终监听 | 共享的第 2 层 (Layer 2) |
+| **子智能体 (SubAgent)** | 直到任务区域关闭 | 独立的群组线程 | 私有的第 3 层 (Layer 3) |
+| **任务智能体 (TaskAgent)** | 直到任务完成 | 通过任务卡片 | 无。运行上下文来自派生的会话快照 |
 
-### System invariants
+### 系统不变性 (Invariants)
 
-These are rules that cannot be violated by any future change:
+这些是未来任何更改都不能违反的规则：
 
-- The agent is never the control plane
-- No execution blocks the Main Agent
-- No background task runs without a fully materialized context
-- All external effects pass through runtime-enforced permissions
+- 智能体永远不是控制平面
+- 任何执行都不会阻塞主智能体
+- 没有任何后台任务会在没有完全实例化的上下文的情况下运行
+- 所有外部影响都必须通过运行时强制执行的权限检查
 
-An ordinary thread creates a new conversation branch with inherited context. A task thread routes back to the source session and becomes a steering input — the user can reply to interrupt or redirect. The system handles the distinction; the agent just works.
+普通线程会创建一个带有继承上下文的新对话分支。任务线程会路由回源会话并成为引导输入——用户可以回复以中断或重定向。系统处理这些区别，智能体只需专注于工作。
 
-**Trade-off:** Managing the lifecycle of SubAgents and TaskAgents adds complexity to both the system and the user's mental model. The benefit is that the Main Agent is never blocked, background work gets real context, and the user can always reach the Main Agent regardless of what else is running.
-
----
-
-## 3. Trust Is Layered, Not Binary
-
-Many AI assistant systems treat trust as binary: the agent either has full tool access or runs sandboxed. Pokoclaw uses a layered model. The meaning of "trusted" depends on what you are talking about.
-
-**The agent is untrusted by default for all external effects.** Every tool call and bash command executes in a constrained context. The agent can try anything, but the execution environment enforces boundaries before anything dangerous happens.
-
-**The host runtime is trusted.** The distinction is between the *agent's outputs* — model responses, tool calls, reasoning chains — and the *infrastructure* that executes them. Agents produce strings; those strings go through a permission check before they become actions.
-
-**Permissions are not properties of the agent. They are properties of the execution environment.** The agent cannot grant itself access; the environment enforces boundaries regardless of what the agent's reasoning suggests. This shift — from trust-as-prompt-discipline to trust-as-runtime-enforcement — is the architectural difference that makes the security model auditable.
-
-This leads to three concrete patterns:
-
-**Explicit permission escalation.** When a tool call hits a permission boundary, it returns a `permission_block`. The agent then explicitly calls `request_permissions`, which surfaces a visible approval to the user. Permission requests are part of the conversation transcript. The user always knows when the agent is asking for more access.
-
-**Two-tier bash execution.** Bash commands run sandboxed by default — OS-level isolation, workspace directory readable/writable, system config directory hard-denied, no Docker dependency. Full access requires explicit user approval with a prefix-scoped grant. Single simple commands can get reusable prefixes. Compound commands involving `&&`, `|`, or heredoc always require a fresh one-shot approval. The agent cannot silently escalate.
-
-**Delegated approval.** When a TaskAgent or unattended task run needs approval, the system first tries the normal visible user approval flow. If the user does not respond before the approval timeout, the runtime can fall back to Main Agent delegated review in a dedicated approval session. After two consecutive user-approval timeouts within the same task execution session, later approvals in that same session route directly to delegated review by default. The delegated approval session uses a restricted tool set — read-only investigation tools plus a dedicated `review_permission_request` tool. This session is for evaluation only; it does not continue executing the task itself.
-
-Delegated approval operates within a policy ceiling defined in `config.toml`. Sensitive permission types — dangerous bash prefixes, access to specific paths, operations above a configured risk threshold — are marked as `always_require_human`. These never flow through delegated approval; they always surface to the user directly. The Main Agent's approval authority is scoped by policy, not unbounded. Decisions are written to an approval ledger in SQLite. The ledger is an audit record, not an authorization source; the source of truth for what is permitted is the policy configuration plus the human-decided boundary.
-
-**Trade-off:** Explicit permission checks and approval sessions add latency and friction to some tool calls. The alternative — silent escalation or hidden approval — makes security invisible and unauditable. Pokoclaw accepts the friction because it makes the trust model something you can reason about and audit.
+**权衡：** 管理子智能体和任务智能体的生命周期增加了系统和用户心理模型的复杂度。其好处是主智能体永远不会被阻塞，后台工作能获得真实的上下文，且无论其他任务运行如何，用户始终能联系到主智能体。
 
 ---
 
-## 4. Storage Follows Access Control
+## 3. 信任是分层的，而非二元的
 
-Pokoclaw has three storage layers. The layering is not organizational — it maps to access control boundaries.
+许多 AI 助手系统将信任视为二元的：智能体要么拥有完整的工具访问权限，要么在沙箱中运行。Pokoclaw 使用分层模型。信任的含义取决于讨论的对象。
 
-| Layer | Location | Who can access | What lives here |
+**默认情况下，智能体在处理所有外部影响时都是不可信的。** 每一个工具调用和 bash 命令都在受限的上下文中执行。智能体可以尝试任何操作，但在发生任何危险之前，执行环境会强制执行边界。
+
+**宿主运行时是可信的。** 区别在于*智能体的输出*（模型响应、工具调用、推理链）与执行它们的*基础设施*。智能体产生字符串；这些字符串在变为动作之前必须经过权限检查。
+
+**权限不是智能体的属性。它们是执行环境的属性。** 智能体不能自行授予访问权限；无论智能体的推理建议什么，环境都会强制执行边界。这种从“信任靠提示词约束”到“信任靠运行时强制”的转变，是使安全模型可审计的架构差异。
+
+这导致了三个具体的模式：
+
+**显式权限提权。** 当工具调用触及权限边界时，它会返回一个 `permission_block`。然后智能体显式调用 `request_permissions`，这会在用户界面上呈现一个可见的审批项。权限请求是对话记录的一部分。用户始终知道智能体何时在请求更多访问权限。
+
+**两级 Bash 执行。** 默认情况下，Bash 命令在沙箱中运行——系统级隔离，工作区目录可读写，系统配置目录硬拒绝（hard-denied），无 Docker 依赖。完全访问需要用户通过前缀范围授权进行显式批准。简单的单一命令可以获得可重用的前缀。涉及 `&&`、`|` 或 heredoc 的复合命令始终需要全新的单次审批。智能体无法静默提权。
+
+**委派审批 (Delegated Approval)。** 当任务智能体或无人值守的任务运行需要审批时，系统首先尝试正常的可见用户审批流程。如果用户在审批超时前没有响应，运行时可以回退到专用审批会话中的主智能体委派评审。在同一个任务执行会话中发生两次连续的用户审批超时后，该会话后续的审批默认直接路由到委派评审。委派审批会话使用受限的工具集——只读调查工具加一个专用的 `review_permission_request` 工具。该会话仅用于评估，不继续执行任务本身。
+
+委派审批在 `config.toml` 定义的政策上限内运行。敏感的权限类型——危险的 bash 前缀、访问特定路径、超过配置风险阈值的操作——被标记为 `always_require_human`。这些永远不会进入委派审批，而是始终直接呈现给用户。主智能体的审批权限受政策限制，而非无界的。决策记录在 SQLite 的审批账本中。该账本是审计记录，而非授权来源；权限的事实来源是政策配置加上人为决定的边界。
+
+**权衡：** 显式权限检查和审批会话会增加某些工具调用的延迟和摩擦。另一种选择——静默提权或隐藏审批——会使安全性变得不可见且不可审计。Pokoclaw 接受这种摩擦，因为它使信任模型变得可推理且可审计。
+
+---
+
+## 4. 存储遵循访问控制
+
+Pokoclaw 有三个存储层。分层不是为了组织，而是为了映射到访问控制边界。
+
+| 层 | 位置 | 访问权限 | 存储内容 |
 |-------|----------|---------------|-----------------|
-| `config.toml` | `~/.pokoclaw/system/` | User / CLI only | Global defaults, hard limits, system policy |
-| `secrets.toml` | `~/.pokoclaw/system/` | Host runtime only | API keys, tokens, credentials |
-| **SQLite** | `~/.pokoclaw/system/pokoclaw.db` | Host runtime | Sessions, task runs, approval ledger, cron state, runtime snapshots |
-| Memory files | `~/.pokoclaw/workspace/` | User + agents | Layered Markdown memory (see below) |
+| `config.toml` | `~/.pokoclaw/system/` | 仅限用户 / CLI | 全局默认值、硬限制、系统政策 |
+| `secrets.toml` | `~/.pokoclaw/system/` | 仅限宿主运行时 | API 密钥、Token、凭证 |
+| **SQLite** | `~/.pokoclaw/system/pokoclaw.db` | 宿主运行时 | 会话、任务运行、审批账本、定时任务状态、运行时快照 |
+| 记忆文件 | `~/.pokoclaw/workspace/` | 用户 + 智能体 | 分层 Markdown 记忆 (见下文) |
 
-Agents receive `*_ref` fields in structured config (e.g., `api_key_ref = "env:ANTHROPIC_API_KEY"`). The host runtime resolves the actual value at use time. Agents never see raw secrets. Spawned processes also have environment variables filtered as a defense-in-depth measure.
+智能体在结构化配置中接收 `*_ref` 字段（例如 `api_key_ref = "env:ANTHROPIC_API_KEY"`）。宿主运行时在执行时解析实际值。智能体永远看不到原始密钥。派生进程的环境变量也会作为深度防御措施进行过滤。
 
-Memory is in Markdown files — readable and editable by both users and agents directly, not just by code:
+记忆存储在 Markdown 文件中——用户和智能体都可以直接读取和编辑，而不仅仅是通过代码：
 
-- **Layer 1 (`SOUL.md`)** — global static identity. Name, persona, values. Shared by all agents.
-- **Layer 2 (`MEMORY.md`)** — shared working memory and Main Agent's long-term memory.
-- **Layer 3** — per-SubAgent private memory at `workspace/subagents/<id>/MEMORY.md`.
+- **第 1 层 (`SOUL.md`)** —— 全局静态身份。名称、人设、价值观。所有智能体共享。
+- **第 2 层 (`MEMORY.md`)** —— 共享的工作记忆和主智能体的长期记忆。
+- **第 3 层** —— 每个子智能体的私有记忆，位于 `workspace/subagents/<id>/MEMORY.md`。
 
-**Why Markdown?** Because it is human-inspectable and directly editable. Users can read what the agent has memorized, fix it if the agent got something wrong, and add entries without touching code or a database. This is a deliberate choice for transparency, not a concession due to simplicity.
+**为什么选择 Markdown？** 因为它是人类可查阅且可直接编辑的。用户可以读取智能体记住了什么，如果智能体记错了可以修复，且无需触碰代码或数据库即可添加条目。这是一个为了透明度而做出的刻意选择，而非为了简单而做出的妥协。
 
-Markdown is not used as a high-write datastore. Operational state — session data, task runs, approval records — lives in SQLite. Memory files are low-frequency artifacts, rewritten deliberately by controlled flows (like Worn-in consolidation). They are not treated as high-throughput state stores.
+Markdown 不会被用作高频写入的数据存储。操作状态——会话数据、任务运行、审批记录——存储在 SQLite 中。记忆文件是低频产物，通过受控流程（如 Worn-in 合并）进行刻意重写。它们不被视为高吞吐量的状态存储。
 
-**Trade-off:** Markdown does not give you ACID transactions or structured queries. Concurrent edits require a simple file lock or single-writer convention. The benefit — inspectability, direct editability, no opaque embedding-only retrieval — is worth it for a personal assistant where the user is an active participant in the memory system.
-
----
-
-## 5. Background Work Needs Real Context
-
-When a cron job fires or the Main Agent spawns a TaskAgent, the system performs a **session fork**: it materializes a snapshot of the owner's current effective context into a new independent session.
-
-This is not a reference or a pointer — it is the full context at that moment:
-- The compacted summary from the parent session
-- The uncompacted message suffix
-- Kickoff guidance explaining what triggered this background task
-- A summary of the most recent related run, if one exists
-
-The forked session then evolves independently. The Main Agent's context continues to compact and accumulate new messages while the background task runs. When the task completes, results surface via task cards in the originating conversation. The user can reply in that thread to steer or interrupt. The forking is invisible to the user.
-
-Without real context materialization, background tasks run blind: they get either stale context from when the user submitted the task, or a bare prompt with no memory of the preceding conversation. Forking the effective context solves both problems.
-
-**Trade-off:** Full context materialization at fork time means background tasks carry some memory overhead and the fork snapshot reflects context state at that instant. If the parent session compacts aggressively while a background task is running, the fork is unaffected — it already has what it needs. The tradeoff is memory and snapshot cost vs. background tasks that actually know what they were doing.
+**权衡：** Markdown 不提供 ACID 事务或结构化查询。并发编辑需要简单的文件锁或单写入者约定。其好处——可查阅性、直接编辑性、无需黑盒的仅向量检索——对于用户作为记忆系统积极参与者的个人助手来说是值得的。
 
 ---
 
-## 6. Self-Harness: The System That Improves Itself
+## 5. 后台工作需要真实的上下文
 
-Most AI assistants improve only when the user explicitly says "remember this." Pokoclaw has a self-harness system — the self-improvement subsystem — that observes how the user actually works, identifies friction, and closes the feedback loop automatically. Configuration lives under the `self-harness` namespace and runs on a configurable cron schedule.
+当定时任务启动或主智能体派生一个任务智能体时，系统会执行 **会话派生 (Session Fork)**：它将所有者当前有效上下文的快照实例化到一个新的独立会话中。
 
-The first concrete implementation under self-harness is **Meditation** — the daily reflective analysis job. It has one mechanism at this stage: **Worn-in**.
+这不仅是一个引用或指针——它是那一时刻的完整上下文：
+- 来自父会话的压缩摘要
+- 未压缩的消息后缀
+- 解释触发此后台任务原因的启动引导 (Kickoff guidance)
+- 最近相关运行的摘要（如果存在）
 
-### Worn-in: Reducing Friction Automatically
+派生出的会话随后独立演化。主智能体的上下文在后台任务运行时继续压缩并积累新消息。当任务完成时，结果通过源对话中的任务卡片呈现。用户可以在该线程中回复以引导或中断。这种派生过程对用户是不可见的。
 
-Worn-in is the friction-learning pipeline. The friction signals it monitors are not technical errors — the user did not say "this is wrong." They stopped responding, rephrased, repeated themselves, or abandoned a branch. These signals are embedded in normal conversation flow and are normally invisible to the system.
+如果没有真实的上下文实例化，后台任务会盲目运行：它们要么获得用户提交任务时的陈旧上下文，要么获得一个没有任何前序对话记忆的空白提示词。派生有效上下文同时解决了这两个问题。
 
-The worn-in pipeline:
-
-1. **Harvest** — extract raw friction signals from the database: user stops and interrupts, repeated corrections, tool failure bursts, slow progress, abandoned branches.
-2. **Triage** — filter out noise. Not every pause or correction is a signal worth acting on.
-3. **Synthesis** — generate a daily `workspace/meditation/<YYYY-MM-DD>.md`. Human-readable. Anyone can open it and see what the system noticed today.
-4. **Consolidation** — the consequential step. Review the day's patterns, cross-reference with the last 7 days of notes, and automatically promote stable conclusions into formal memory. Rewrite the canonical state of the affected memory files — not appends. Merge duplicates, absorb outdated entries, improve phrasing over time.
-
-The name worn-in comes from the physical intuition: a new pair of leather shoes is stiff and uncomfortable at first, but becomes comfortable after wearing them in. The friction between user and agent decreases with use — not because the user explicitly taught it, but because the system watched and noticed.
-
-**Guardrails.** Worn-in promotion is conservative by design:
-- Only stable, repeated patterns are promoted. One-off frustration is noise, not signal.
-- Consolidation rewrites are scoped to specific canonical memory files. It cannot arbitrarily mutate any workspace file.
-- Every rewrite is diffable and reversible. The user can review and revert.
-- The daily `meditation/<date>.md` is always human-readable. The system explains what it noticed.
-- Worn-in can be disabled or scoped via `self-harness.meditation.enabled` and `self-harness.meditation.cron`.
-
-Worn-in is orthogonal to the skill system. Worn-in learns from *runtime friction*; skills encode *reusable procedures*. They address different improvement vectors and live in different places.
-
-**Trade-off:** Automatic memory rewriting carries real risk — the agent could promote a wrong lesson and gradually drift memory in a bad direction. The guardrails above mitigate this: conservative promotion, scoped file targets, diffable rewrites, and user-visible daily notes. The alternative — only improving when the user explicitly instructs — means the system never learns from the friction signals it cannot see.
+**权衡：** 在派生时进行完整的上下文实例化意味着后台任务会携带一定的内存开销，且派生快照反映的是那一瞬间的上下文状态。如果父会话在后台任务运行时进行了激进的压缩，派生会话不会受影响——它已经拥有了所需的内容。权衡点在于内存和快照成本，与让后台任务真正知道自己在做什么之间的取舍。
 
 ---
 
-## What Pokoclaw Is Not
+## 6. 自治理 (Self-Harness)：自我完善的系统
 
-Pokoclaw is intentionally not the following:
+大多数 AI 助手只有在用户明确说“记住这个”时才会改进。Pokoclaw 拥有一个自治理系统——自我改进子系统，它观察用户的实际工作方式，识别摩擦，并自动关闭反馈循环。配置位于 `self-harness` 命名空间下，并按可配置的定时计划运行。
 
-- **A single-loop chatbot with tools.** It has a multi-role agent model, a layered architecture, and a self-harness system.
-- **An agent that runs without constraints.** Trust boundaries are enforced by the host runtime, not by the model's self-discipline.
-- **A background scheduler that runs blind prompts.** TaskAgents fork the full effective context; they are not given bare prompts with no conversation history.
-- **A memory system that relies on opaque embeddings only.** Memory is in Markdown files, readable and editable by the user.
-- **A system that trusts the agent with secrets.** Agents receive `*_ref` fields. The host runtime resolves actual values. Agents cannot exfiltrate secrets they never received.
-- **A system that improves only on request.** The self-harness subsystem observes friction signals automatically and closes the feedback loop without being asked.
+自治理下的第一个具体实现是 **Meditation (冥想)** —— 每日反思分析任务。在此阶段它有一个核心机制：**Worn-in (磨合)**。
+
+### Worn-in：自动减少摩擦
+
+Worn-in 是磨合学习流水线。它监测的摩擦信号不是技术错误——用户并没有说“这错了”。他们停止了响应、重新措辞、重复自己或放弃了一个分支。这些信号嵌入在正常的对话流中，通常对系统是不可见的。
+
+Worn-in 流水线：
+
+1. **收获 (Harvest)** —— 从数据库中提取原始摩擦信号：用户停止并中断、重复修正、工具调用故障爆发、进展缓慢、放弃的分支。
+2. **分选 (Triage)** —— 过滤噪音。并不是每一次停顿或修正都是值得采取行动的信号。
+3. **综合 (Synthesis)** —— 生成每日的 `workspace/meditation/<YYYY-MM-DD>.md`。人类可读，任何人都可以打开它查看系统今天注意到了什么。
+4. **巩固 (Consolidation)** —— 关键步骤。评审当天的模式，交叉参考过去 7 天的笔记，并自动将稳定的结论提升（promote）为正式记忆。重写受影响记忆文件的规范状态（canonical state）——而非追加。合并重复项，吸收过时条目，随着时间的推移改进措辞。
+
+Worn-in 这个名字源于物理直觉：一双新皮鞋起初是僵硬且不舒服的，但在磨合一段时间后会变得舒适。用户与智能体之间的摩擦随着使用而减少——不是因为用户显式地教了它，而是因为系统在观察和留意。
+
+**护栏 (Guardrails)。** Worn-in 的提升设计是保守的：
+- 只有稳定的、重复出现的模式才会被提升。偶然的挫折是噪音，而非信号。
+- 巩固重写被限制在特定的规范记忆文件中。它不能随意修改任何工作区文件。
+- 每一次重写都是可对比（diffable）且可逆的。用户可以查看并撤销。
+- 每日的 `meditation/<date>.md` 始终是人类可读的。系统会解释它注意到了什么。
+- Worn-in 可以通过 `self-harness.meditation.enabled` 和 `self-harness.meditation.cron` 禁用或限定范围。
+
+Worn-in 与技能 (Skill) 系统是正交的。Worn-in 从*运行时摩擦*中学习；技能编码的是*可重用的规程*。它们解决不同的改进维度，且存在于不同的位置。
+
+**权衡：** 自动记忆重写带有真实风险——智能体可能会提升错误的教训，并逐渐将记忆引向错误的方向。上述护栏缓解了这一点：保守的提升策略、限定的文件目标、可对比的重写以及用户可见的每日笔记。另一种选择——仅在用户显式指示时才改进——意味着系统永远无法从它看不见的摩擦信号中学习。
 
 ---
 
-## Summary: The Architectural Shift
+## Pokoclaw 不是什么
 
-Most agent systems are built around an **agent loop**:
+Pokoclaw 刻意不设计为以下形式：
 
-- execution, control, context, and permissions are coupled inside the loop
-- the agent is both the executor and the control plane
-- the system evolves within a continuous, stateful process
+- **带有工具的单循环聊天机器人。** 它拥有多角色智能体模型、分层架构和自治理系统。
+- **无约束运行的智能体。** 信任边界由宿主运行时强制执行，而非靠智能体的自律。
+- **运行盲目提示词的后台调度器。** 任务智能体会派生完整的有效上下文；它们不会被给予没有对话历史的空白提示词。
+- **仅依赖黑盒向量检索的记忆系统。** 记忆存储在 Markdown 文件中，用户可读可编辑。
+- **将密钥信任给智能体的系统。** 智能体接收的是 `*_ref` 字段。宿主运行时解析实际值。智能体无法窃取它们从未收到的密钥。
+- **仅在请求时才改进的系统。** 自治理子系统自动观察摩擦信号，并在无需请求的情况下关闭反馈循环。
 
-Pokoclaw separates these concerns:
+---
 
-| | In many agent-loop systems | In Pokoclaw |
+## 总结：架构的转变
+
+大多数智能体系统围绕 **智能体循环 (Agent loop)** 构建：
+
+- 执行、控制、上下文和权限在循环内部耦合
+- 智能体既是执行者也是控制平面
+- 系统在一个持续的有状态过程中演化
+
+Pokoclaw 分离了这些关注点：
+
+| | 在许多“智能体循环”系统中 | 在 Pokoclaw 中 |
 |---|---|---|
-| **Control** | The agent loop is the control plane | Orchestration owns routing, scheduling, lifecycle |
-| **Context** | Continuous, shared, global | Scoped per role; forked for background work |
-| **Trust** | Embedded in execution path or prompt | Enforced by the host runtime, outside the loop |
-| **Channels** | Tightly coupled to runtime | Decoupled via event stream adapter |
-| **Improvement** | On explicit request only | Automatic friction feedback loop |
+| **控制 (Control)** | 智能体循环即控制平面 | 编排层拥有路由、调度和生命周期 |
+| **上下文 (Context)** | 持续、共享、全局 | 按角色限定范围；为后台工作派生 |
+| **信任 (Trust)** | 嵌入在执行路径或提示词中 | 由宿主运行时在循环外强制执行 |
+| **渠道 (Channels)** | 与运行时紧密耦合 | 通过事件流适配器解耦 |
+| **改进 (Improvement)** | 仅在显式请求时进行 | 自动摩擦反馈循环 |
 
-The shift:
+这种转变：
 
 ```
-many agent-loop systems:   agent → system
-Pokoclaw:                  system → agents
+许多智能体循环系统：   智能体 → 系统
+Pokoclaw：            系统 → 智能体
 ```
 
-The agent executes within boundaries set by the system. The system owns the control plane. This is not a structural optimization — it is an architectural commitment that makes the other properties (observability, auditability, isolation, self-improvement) possible.
+智能体在系统设置的边界内执行。系统拥有控制平面。这不仅是结构上的优化，更是一种架构上的承诺，使得其他特性（可观测性、可审计性、隔离性、自我完善）成为可能。

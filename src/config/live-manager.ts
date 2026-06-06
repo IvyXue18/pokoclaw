@@ -102,6 +102,14 @@ export class LiveConfigManager {
           }
           this.scheduleReload(`watch:${normalized}`);
         });
+        watcher.on("error", (error: Error) => {
+          logger.warn("config directory watcher failed", {
+            dirPath,
+            error: error.message,
+          });
+          watcher.close();
+          this.watchers.delete(dirPath);
+        });
         this.watchers.set(dirPath, watcher);
       } catch (error: unknown) {
         logger.warn("failed to start config directory watcher", {

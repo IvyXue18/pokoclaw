@@ -62,7 +62,12 @@ import { SessionsRepo } from "@/src/storage/repos/sessions.repo.js";
 import { SubagentCreationRequestsRepo } from "@/src/storage/repos/subagent-creation-requests.repo.js";
 import { TaskRunsRepo } from "@/src/storage/repos/task-runs.repo.js";
 import { TaskWorkstreamsRepo } from "@/src/storage/repos/task-workstreams.repo.js";
-import type { SubagentCreationRequest, TaskRun } from "@/src/storage/schema/types.js";
+import type { Agent, SubagentCreationRequest, TaskRun } from "@/src/storage/schema/types.js";
+import {
+  type AgentHandoffPayload,
+  buildAgentHandoffPayload,
+  parseAgentHandoffPayload,
+} from "@/src/tasks/agent-handoff-payload.js";
 import {
   buildBackgroundTaskPayload,
   parseBackgroundTaskPayload,
@@ -101,8 +106,23 @@ export interface ResolveSubagentCreationRequestResult {
 interface PendingBackgroundTaskCompletionNotice {
   taskRunId: string;
   sourceSessionId: string;
+  messageType: "background_task_completion" | "agent_handoff_completion";
   content: string;
   createdAt: Date;
+}
+
+interface PendingAgentHandoffCompletionNotice {
+  taskRunId: string;
+  content: string;
+  createdAt: Date;
+}
+
+interface PendingAgentHandoffCompletionBatch {
+  sourceRunId: string;
+  returnToSessionId: string;
+  taskRunIds: Set<string>;
+  noticesByTaskRunId: Map<string, PendingAgentHandoffCompletionNotice>;
+  sourceRunClosed: boolean;
 }
 
 // AgentManager is the orchestration-facing runtime entrypoint.
@@ -117,6 +137,11 @@ export class AgentManager {
     string,
     PendingBackgroundTaskCompletionNotice[]
   >();
+  private readonly pendingAgentHandoffCompletionBatches = new Map<
+    string,
+    PendingAgentHandoffCompletionBatch
+  >();
+  private readonly agentHandoffBatchKeysByTaskRunId = new Map<string, string>();
 
   constructor(private readonly deps: AgentManagerDependencies) {}
 
@@ -642,6 +667,169 @@ export class AgentManager {
     };
   }
 
+  async handoffToAgent(input: {
+    sourceSessionId: string;
+    sourceRunId?: string;
+    targetAgent: string;
+    context: string;
+    task: string;
+    expectedOutput: string;
+    source?: string;
+    returnTo?: string;
+  }): Promise<{
+    accepted: boolean;
+    taskRunId: string;
+    targetAgentId: string;
+    targetAgentName: string | null;
+    returnToSessionId: string;
+    returnToLabel: string;
+  }> {
+    const sessionsRepo = new SessionsRepo(this.deps.storage);
+    const agentsRepo = new AgentsRepo(this.deps.storage);
+    const sourceSession = sessionsRepo.getById(input.sourceSessionId);
+    if (sourceSession == null) {
+      throw new Error(`Cannot hand off from unknown session ${input.sourceSessionId}`);
+    }
+    if (sourceSession.purpose !== "chat") {
+      throw new Error(
+        `Cannot hand off from non-chat session ${sourceSession.id} (${sourceSession.purpose})`,
+      );
+    }
+    if (sourceSession.ownerAgentId == null) {
+      throw new Error(`Cannot hand off from unowned session ${sourceSession.id}`);
+    }
+
+    const sourceAgent = agentsRepo.getById(sourceSession.ownerAgentId);
+    if (sourceAgent == null || (sourceAgent.kind !== "main" && sourceAgent.kind !== "sub")) {
+      throw new Error(
+        `Cannot hand off from unsupported agent kind ${sourceAgent?.kind ?? "unknown"} in session ${sourceSession.id}`,
+      );
+    }
+
+    const targetAgent = resolveHandoffTargetAgent({
+      agentsRepo,
+      sourceAgentId: sourceAgent.id,
+      targetAgent: input.targetAgent,
+    });
+    if (targetAgent == null) {
+      throw new Error(
+        [
+          `Cannot find target Agent for handoff: ${input.targetAgent}`,
+          `Available active Agents: ${renderHandoffTargetHints({
+            agentsRepo,
+            sourceAgentId: sourceAgent.id,
+          })}`,
+        ].join(". "),
+      );
+    }
+    if (targetAgent.id === sourceAgent.id) {
+      throw new Error("Cannot hand off a task to the same Agent. Keep the work in this session.");
+    }
+
+    const targetChatSession = sessionsRepo.findLatestByOwnerAgent(targetAgent.id, {
+      purpose: "chat",
+      statuses: ["active"],
+    });
+    if (targetChatSession == null) {
+      throw new Error(
+        `Cannot hand off to Agent ${targetAgent.displayName ?? targetAgent.id} because it has no active chat session.`,
+      );
+    }
+
+    const handoffContext = input.context.trim();
+    const task = input.task.trim();
+    const expectedOutput = input.expectedOutput.trim();
+    if (handoffContext.length === 0 || task.length === 0 || expectedOutput.length === 0) {
+      throw new Error("Cannot hand off with empty context, task, or expected output.");
+    }
+
+    const returnTarget = resolveHandoffReturnTarget({
+      sessionsRepo,
+      agentsRepo,
+      sourceAgent,
+      sourceSession,
+      ...(input.returnTo === undefined ? {} : { returnTo: input.returnTo }),
+    });
+    const payload: AgentHandoffPayload = {
+      kind: "agent_handoff",
+      version: 1,
+      targetAgentId: targetAgent.id,
+      targetAgentName: targetAgent.displayName ?? null,
+      source: {
+        agentId: sourceAgent.id,
+        agentName: sourceAgent.displayName ?? null,
+        sessionId: sourceSession.id,
+        conversationId: sourceSession.conversationId,
+        runId: input.sourceRunId?.trim() || null,
+        project: input.source?.trim() || null,
+      },
+      returnTo: {
+        sessionId: returnTarget.session.id,
+        conversationId: returnTarget.session.conversationId,
+        label: returnTarget.label,
+      },
+      context: handoffContext,
+      task,
+      expectedOutput,
+    };
+
+    const created = this.createTaskExecution({
+      runType: "delegate",
+      ownerAgentId: targetAgent.id,
+      conversationId: targetChatSession.conversationId,
+      branchId: targetChatSession.branchId,
+      initiatorSessionId: sourceSession.id,
+      forkSourceSessionId: sourceSession.id,
+      contextMode: "group",
+      description: buildHandoffDescription(targetAgent.displayName ?? targetAgent.id, task),
+      inputJson: buildAgentHandoffPayload(payload),
+    });
+
+    if (payload.source.runId != null) {
+      this.trackAgentHandoffBatchTask({
+        sourceRunId: payload.source.runId,
+        returnToSessionId: returnTarget.session.id,
+        taskRunId: created.taskRun.id,
+      });
+    }
+
+    logger.info("starting agent handoff task run asynchronously", {
+      sourceSessionId: sourceSession.id,
+      sourceAgentId: sourceAgent.id,
+      targetAgentId: targetAgent.id,
+      taskRunId: created.taskRun.id,
+      executionSessionId: created.executionSession.id,
+      returnToSessionId: returnTarget.session.id,
+    });
+
+    void this.runCreatedTaskExecution({ created })
+      .then((result) => {
+        logger.info("agent handoff task run settled", {
+          sourceSessionId: sourceSession.id,
+          targetAgentId: targetAgent.id,
+          taskRunId: created.taskRun.id,
+          status: result.status,
+        });
+      })
+      .catch((error: unknown) => {
+        logger.error("agent handoff task run failed before settlement", {
+          sourceSessionId: sourceSession.id,
+          targetAgentId: targetAgent.id,
+          taskRunId: created.taskRun.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+
+    return {
+      accepted: true,
+      taskRunId: created.taskRun.id,
+      targetAgentId: targetAgent.id,
+      targetAgentName: targetAgent.displayName ?? null,
+      returnToSessionId: returnTarget.session.id,
+      returnToLabel: returnTarget.label,
+    };
+  }
+
   suppressBackgroundTaskCompletionNotice(input: { taskRunId: string }): void {
     this.suppressedBackgroundTaskCompletionNotices.add(input.taskRunId);
     const removedCount = this.removeQueuedBackgroundTaskCompletionNotice(input.taskRunId);
@@ -663,7 +851,7 @@ export class AgentManager {
     });
     logSettledTaskExecution("completed", settled);
     this.publishTaskRunSettledEvent("task_run_completed", settled);
-    this.appendBackgroundTaskCompletionNoticeIfNeeded(settled.taskRun);
+    this.appendDelegateTaskCompletionNoticeIfNeeded(settled.taskRun);
     return settled;
   }
 
@@ -680,7 +868,7 @@ export class AgentManager {
     });
     logSettledTaskExecution("blocked", settled);
     this.publishTaskRunSettledEvent("task_run_blocked", settled);
-    this.appendBackgroundTaskCompletionNoticeIfNeeded(settled.taskRun);
+    this.appendDelegateTaskCompletionNoticeIfNeeded(settled.taskRun);
     return settled;
   }
 
@@ -699,7 +887,7 @@ export class AgentManager {
     });
     logSettledTaskExecution("failed", settled);
     this.publishTaskRunSettledEvent("task_run_failed", settled);
-    this.appendBackgroundTaskCompletionNoticeIfNeeded(settled.taskRun);
+    this.appendDelegateTaskCompletionNoticeIfNeeded(settled.taskRun);
     return settled;
   }
 
@@ -718,7 +906,7 @@ export class AgentManager {
     });
     logSettledTaskExecution("cancelled", settled);
     this.publishTaskRunSettledEvent("task_run_cancelled", settled);
-    this.appendBackgroundTaskCompletionNoticeIfNeeded(settled.taskRun);
+    this.appendDelegateTaskCompletionNoticeIfNeeded(settled.taskRun);
     return settled;
   }
 
@@ -956,6 +1144,166 @@ export class AgentManager {
     );
   }
 
+  private appendDelegateTaskCompletionNoticeIfNeeded(taskRun: TaskRun): void {
+    this.appendAgentHandoffCompletionNoticeIfNeeded(taskRun);
+    this.appendBackgroundTaskCompletionNoticeIfNeeded(taskRun);
+  }
+
+  private appendAgentHandoffCompletionNoticeIfNeeded(taskRun: TaskRun): void {
+    const handoffPayload = parseAgentHandoffPayload(taskRun.inputJson);
+    if (taskRun.runType !== "delegate" || handoffPayload == null) {
+      return;
+    }
+
+    if (this.suppressedBackgroundTaskCompletionNotices.has(taskRun.id)) {
+      this.suppressedBackgroundTaskCompletionNotices.delete(taskRun.id);
+      logger.debug("skipped agent handoff completion notice because it was suppressed", {
+        taskRunId: taskRun.id,
+      });
+      return;
+    }
+
+    const sessionsRepo = new SessionsRepo(this.deps.storage);
+    const returnToSession = sessionsRepo.getById(handoffPayload.returnTo.sessionId);
+    if (returnToSession == null || returnToSession.purpose !== "chat") {
+      return;
+    }
+
+    const finishedAtDate =
+      taskRun.finishedAt == null || Number.isNaN(Date.parse(taskRun.finishedAt))
+        ? new Date()
+        : new Date(taskRun.finishedAt);
+    const content = renderAgentHandoffCompletionNotice({
+      taskRun,
+      payload: handoffPayload,
+    });
+    const batchKey = this.agentHandoffBatchKeysByTaskRunId.get(taskRun.id);
+    if (batchKey != null) {
+      const batch = this.pendingAgentHandoffCompletionBatches.get(batchKey);
+      if (batch != null) {
+        batch.noticesByTaskRunId.set(taskRun.id, {
+          taskRunId: taskRun.id,
+          content,
+          createdAt: finishedAtDate,
+        });
+        this.tryFlushAgentHandoffCompletionBatch(batchKey);
+        return;
+      }
+      this.agentHandoffBatchKeysByTaskRunId.delete(taskRun.id);
+    }
+
+    this.submitAgentHandoffCompletionNotice({
+      taskRunId: taskRun.id,
+      sessionId: returnToSession.id,
+      content,
+      createdAt: finishedAtDate,
+    });
+  }
+
+  private submitAgentHandoffCompletionNotice(input: {
+    taskRunId: string;
+    sessionId: string;
+    content: string;
+    createdAt: Date;
+  }): void {
+    void this.deps.ingress
+      .submitMessage({
+        sessionId: input.sessionId,
+        scenario: "chat",
+        content: input.content,
+        messageType: "agent_handoff_completion",
+        visibility: "hidden_system",
+        createdAt: input.createdAt,
+      })
+      .then((result) => {
+        logger.info("submitted agent handoff completion notice to return session", {
+          taskRunId: input.taskRunId,
+          sessionId: input.sessionId,
+          status: result.status,
+        });
+      })
+      .catch((error: unknown) => {
+        logger.warn("failed to submit agent handoff completion notice to return session", {
+          taskRunId: input.taskRunId,
+          sessionId: input.sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }
+
+  private trackAgentHandoffBatchTask(input: {
+    sourceRunId: string;
+    returnToSessionId: string;
+    taskRunId: string;
+  }): void {
+    const batchKey = buildAgentHandoffBatchKey({
+      sourceRunId: input.sourceRunId,
+      returnToSessionId: input.returnToSessionId,
+    });
+    const batch =
+      this.pendingAgentHandoffCompletionBatches.get(batchKey) ??
+      ({
+        sourceRunId: input.sourceRunId,
+        returnToSessionId: input.returnToSessionId,
+        taskRunIds: new Set<string>(),
+        noticesByTaskRunId: new Map<string, PendingAgentHandoffCompletionNotice>(),
+        sourceRunClosed: false,
+      } satisfies PendingAgentHandoffCompletionBatch);
+
+    batch.taskRunIds.add(input.taskRunId);
+    this.pendingAgentHandoffCompletionBatches.set(batchKey, batch);
+    this.agentHandoffBatchKeysByTaskRunId.set(input.taskRunId, batchKey);
+    logger.debug("tracked agent handoff task in completion batch", {
+      sourceRunId: input.sourceRunId,
+      returnToSessionId: input.returnToSessionId,
+      taskRunId: input.taskRunId,
+      batchSize: batch.taskRunIds.size,
+    });
+  }
+
+  private closeAgentHandoffCompletionBatchesForSourceRun(sourceRunId: string): void {
+    for (const [batchKey, batch] of this.pendingAgentHandoffCompletionBatches.entries()) {
+      if (batch.sourceRunId !== sourceRunId) {
+        continue;
+      }
+      batch.sourceRunClosed = true;
+      this.tryFlushAgentHandoffCompletionBatch(batchKey);
+    }
+  }
+
+  private tryFlushAgentHandoffCompletionBatch(batchKey: string): void {
+    const batch = this.pendingAgentHandoffCompletionBatches.get(batchKey);
+    if (batch == null || !batch.sourceRunClosed) {
+      return;
+    }
+    if (batch.noticesByTaskRunId.size < batch.taskRunIds.size) {
+      return;
+    }
+
+    const notices = [...batch.noticesByTaskRunId.values()].sort(
+      (left, right) => left.createdAt.getTime() - right.createdAt.getTime(),
+    );
+    const createdAt =
+      notices.length === 0
+        ? new Date()
+        : new Date(Math.max(...notices.map((notice) => notice.createdAt.getTime())));
+
+    this.pendingAgentHandoffCompletionBatches.delete(batchKey);
+    for (const taskRunId of batch.taskRunIds) {
+      this.agentHandoffBatchKeysByTaskRunId.delete(taskRunId);
+    }
+
+    this.submitAgentHandoffCompletionNotice({
+      taskRunId: batch.sourceRunId,
+      sessionId: batch.returnToSessionId,
+      content: renderAgentHandoffCompletionBatchNotice({
+        sourceRunId: batch.sourceRunId,
+        notices,
+      }),
+      createdAt,
+    });
+  }
+
   private appendBackgroundTaskCompletionNoticeIfNeeded(taskRun: TaskRun): void {
     const backgroundPayload = parseBackgroundTaskPayload(taskRun.inputJson);
     if (taskRun.runType !== "delegate" || backgroundPayload == null) {
@@ -991,6 +1339,7 @@ export class AgentManager {
     this.enqueueBackgroundTaskCompletionNotice({
       taskRunId: taskRun.id,
       sourceSessionId: sourceSession.id,
+      messageType: "background_task_completion",
       content,
       createdAt: finishedAtDate,
     });
@@ -1011,6 +1360,7 @@ export class AgentManager {
       event.type === "run_cancelled"
     ) {
       this.activeSessionRuns.delete(event.sessionId);
+      this.closeAgentHandoffCompletionBatchesForSourceRun(event.runId);
       this.flushBackgroundTaskCompletionNoticesForSession({
         sessionId: event.sessionId,
         trigger: event.type,
@@ -1093,7 +1443,7 @@ export class AgentManager {
         sessionId: sourceSession.id,
         seq: messagesRepo.getNextSeq(sourceSession.id),
         role: "user",
-        messageType: "background_task_completion",
+        messageType: notice.messageType,
         visibility: "hidden_system",
         payloadJson: JSON.stringify({ content: notice.content }),
         createdAt: notice.createdAt,
@@ -1203,4 +1553,276 @@ function renderBackgroundTaskCompletionNotice(input: {
   );
   lines.push("</system_event>");
   return lines.join("\n");
+}
+
+function renderAgentHandoffCompletionNotice(input: {
+  taskRun: TaskRun;
+  payload: AgentHandoffPayload;
+}): string {
+  const lines = [
+    '<system_event type="agent_handoff_completion">',
+    `task_run_id: ${input.taskRun.id}`,
+    `status: ${input.taskRun.status}`,
+    `target_agent_id: ${input.payload.targetAgentId}`,
+  ];
+
+  if (input.payload.targetAgentName != null) {
+    lines.push(`target_agent_name: ${input.payload.targetAgentName}`);
+  }
+  lines.push(`source_agent_id: ${input.payload.source.agentId}`);
+  if (input.payload.source.agentName != null) {
+    lines.push(`source_agent_name: ${input.payload.source.agentName}`);
+  }
+  if (input.payload.source.project != null) {
+    lines.push(`source_project: ${input.payload.source.project}`);
+  }
+  lines.push(`return_to: ${input.payload.returnTo.label}`);
+
+  if (input.taskRun.description != null && input.taskRun.description.trim().length > 0) {
+    lines.push(`description: ${input.taskRun.description.trim()}`);
+  }
+  if (input.taskRun.resultSummary != null && input.taskRun.resultSummary.trim().length > 0) {
+    lines.push(`result_summary: ${input.taskRun.resultSummary.trim()}`);
+  }
+  if (input.taskRun.errorText != null && input.taskRun.errorText.trim().length > 0) {
+    lines.push(`error: ${input.taskRun.errorText.trim()}`);
+  }
+  if (input.taskRun.finishedAt != null && input.taskRun.finishedAt.trim().length > 0) {
+    lines.push(`finished_at: ${input.taskRun.finishedAt}`);
+  }
+
+  lines.push("handoff_context:");
+  lines.push(input.payload.context);
+  lines.push("handoff_task:");
+  lines.push(input.payload.task);
+  lines.push("expected_output:");
+  lines.push(input.payload.expectedOutput);
+  lines.push(
+    "This is a system completion notice for a cross-Agent handoff. Do not echo this raw block to the user.",
+  );
+  lines.push(
+    "When surfacing it, summarize in CEO Office style: conclusion, impact on projects/business, risks, next actions, decisions needed, and memory/lesson candidates when relevant.",
+  );
+  lines.push("</system_event>");
+  return lines.join("\n");
+}
+
+function renderAgentHandoffCompletionBatchNotice(input: {
+  sourceRunId: string;
+  notices: PendingAgentHandoffCompletionNotice[];
+}): string {
+  const lines = [
+    '<system_event type="agent_handoff_completion_batch">',
+    `source_run_id: ${input.sourceRunId}`,
+    `completion_count: ${input.notices.length}`,
+    "The following cross-Agent handoffs belong to the same source CEO Office run and should be summarized together.",
+  ];
+
+  for (const [index, notice] of input.notices.entries()) {
+    lines.push(`<handoff_completion index="${index + 1}" task_run_id="${notice.taskRunId}">`);
+    lines.push(notice.content);
+    lines.push("</handoff_completion>");
+  }
+
+  lines.push(
+    "Do not reply once per handoff. Produce one CEO Office synthesis covering all completed handoffs: overall conclusion, per-Agent findings, conflicts, risks, next actions, decisions needed, and memory/lesson candidates when relevant.",
+  );
+  lines.push("</system_event>");
+  return lines.join("\n");
+}
+
+function resolveHandoffTargetAgent(input: {
+  agentsRepo: AgentsRepo;
+  sourceAgentId: string;
+  targetAgent: string;
+}): Agent | null {
+  const trimmedTarget = input.targetAgent.trim();
+  if (trimmedTarget.length === 0) {
+    return null;
+  }
+
+  const sourceAgent = input.agentsRepo.getById(input.sourceAgentId);
+  if (sourceAgent == null) {
+    return null;
+  }
+  const mainAgentId = sourceAgent.kind === "main" ? sourceAgent.id : sourceAgent.mainAgentId;
+  if (mainAgentId == null) {
+    return null;
+  }
+
+  const direct = input.agentsRepo.getById(trimmedTarget);
+  if (direct != null && isAgentInSameCompany(direct, mainAgentId)) {
+    return direct;
+  }
+
+  const candidates = [
+    input.agentsRepo.getById(mainAgentId),
+    ...input.agentsRepo.listByMainAgent(mainAgentId),
+  ].filter((agent): agent is Agent => agent != null && agent.status === "active");
+
+  const normalizedTarget = normalizeAgentLookupName(trimmedTarget);
+  const exactMatches = candidates.filter(
+    (agent) => normalizeAgentLookupName(agent.displayName ?? "") === normalizedTarget,
+  );
+  if (exactMatches.length === 1) {
+    return exactMatches[0] ?? null;
+  }
+
+  const idMatches = candidates.filter(
+    (agent) => normalizeAgentLookupName(agent.id) === normalizedTarget,
+  );
+  if (idMatches.length === 1) {
+    return idMatches[0] ?? null;
+  }
+
+  const aliasMatches = candidates.filter((agent) =>
+    getHandoffAgentLookupAliases(agent).includes(normalizedTarget),
+  );
+  if (aliasMatches.length === 1) {
+    return aliasMatches[0] ?? null;
+  }
+
+  const containsMatches = candidates.filter((agent) =>
+    isUniqueReadableHandoffMatch({
+      aliases: getHandoffAgentLookupAliases(agent),
+      target: normalizedTarget,
+    }),
+  );
+  if (containsMatches.length === 1) {
+    return containsMatches[0] ?? null;
+  }
+
+  return null;
+}
+
+function renderHandoffTargetHints(input: {
+  agentsRepo: AgentsRepo;
+  sourceAgentId: string;
+}): string {
+  const sourceAgent = input.agentsRepo.getById(input.sourceAgentId);
+  if (sourceAgent == null) {
+    return "(none)";
+  }
+  const mainAgentId = sourceAgent.kind === "main" ? sourceAgent.id : sourceAgent.mainAgentId;
+  if (mainAgentId == null) {
+    return "(none)";
+  }
+  const candidates = [
+    input.agentsRepo.getById(mainAgentId),
+    ...input.agentsRepo.listByMainAgent(mainAgentId),
+  ].filter((agent): agent is Agent => agent != null && agent.status === "active");
+
+  return candidates.map((agent) => agent.displayName ?? agent.id).join(", ");
+}
+
+function resolveHandoffReturnTarget(input: {
+  sessionsRepo: SessionsRepo;
+  agentsRepo: AgentsRepo;
+  sourceAgent: Agent;
+  sourceSession: { id: string; conversationId: string };
+  returnTo?: string;
+}): {
+  session: { id: string; conversationId: string };
+  label: string;
+} {
+  const requested = input.returnTo?.trim() ?? "";
+  if (requested.length > 0 && shouldReturnToMainAgent(requested)) {
+    const mainAgentId =
+      input.sourceAgent.kind === "main" ? input.sourceAgent.id : input.sourceAgent.mainAgentId;
+    if (mainAgentId == null) {
+      throw new Error("Cannot return handoff result to CEO Office without a main Agent.");
+    }
+
+    const mainSession = input.sessionsRepo.findLatestByOwnerAgent(mainAgentId, {
+      purpose: "chat",
+      statuses: ["active"],
+    });
+    if (mainSession == null) {
+      throw new Error(
+        "Cannot return handoff result to CEO Office because no active main chat exists.",
+      );
+    }
+
+    return {
+      session: {
+        id: mainSession.id,
+        conversationId: mainSession.conversationId,
+      },
+      label: requested,
+    };
+  }
+
+  return {
+    session: {
+      id: input.sourceSession.id,
+      conversationId: input.sourceSession.conversationId,
+    },
+    label: requested.length > 0 ? requested : "CEO Office / source session",
+  };
+}
+
+function shouldReturnToMainAgent(value: string): boolean {
+  const normalized = normalizeAgentLookupName(value);
+  return (
+    normalized.includes("ceo") ||
+    normalized.includes("main") ||
+    normalized.includes("主 agent") ||
+    normalized.includes("主agent") ||
+    normalized.includes("主群") ||
+    normalized.includes("总控") ||
+    normalized.includes("面包")
+  );
+}
+
+function isAgentInSameCompany(agent: Agent, mainAgentId: string): boolean {
+  return agent.id === mainAgentId || agent.mainAgentId === mainAgentId;
+}
+
+function normalizeAgentLookupName(value: string): string {
+  return value
+    .normalize("NFKC")
+    .trim()
+    .toLocaleLowerCase()
+    .replace(/[\p{Extended_Pictographic}]/gu, " ")
+    .replace(/[|｜/／\\,，、:：;；\-—–_()[\]{}（）【】《》<>]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function getHandoffAgentLookupAliases(agent: Agent): string[] {
+  const values = [agent.id, agent.displayName ?? ""];
+  const displayName = agent.displayName ?? "";
+  for (const part of displayName.split(/[|｜/／\\,，、:：;；\-—–_()[\]{}（）【】《》<>]+/u)) {
+    values.push(part);
+  }
+
+  const unique = new Set(
+    values.map((value) => normalizeAgentLookupName(value)).filter((value) => value.length > 0),
+  );
+  return [...unique];
+}
+
+function isUniqueReadableHandoffMatch(input: { aliases: string[]; target: string }): boolean {
+  if (input.target.length < 2) {
+    return false;
+  }
+
+  return input.aliases.some((alias) => {
+    if (alias.length < 2) {
+      return false;
+    }
+    return alias.includes(input.target) || input.target.includes(alias);
+  });
+}
+
+function buildHandoffDescription(targetAgentName: string, task: string): string {
+  const taskPreview = task.length > 80 ? `${task.slice(0, 77)}...` : task;
+  return `Handoff to ${targetAgentName}: ${taskPreview}`;
+}
+
+function buildAgentHandoffBatchKey(input: {
+  sourceRunId: string;
+  returnToSessionId: string;
+}): string {
+  return `${input.sourceRunId}::${input.returnToSessionId}`;
 }

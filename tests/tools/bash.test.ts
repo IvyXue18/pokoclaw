@@ -1235,6 +1235,78 @@ Use this exact bash argument object on the next retry if full access is warrante
 
     expect(executeSandboxedBashMock).not.toHaveBeenCalled();
   });
+
+  test("blocks lark-cli calls in sandboxed mode and points to first-class Lark tools", async () => {
+    handle = await createTestDatabase(import.meta.url);
+    seedConversationAndAgentFixture(handle);
+
+    const registry = new ToolRegistry([createBashTool()]);
+
+    const failure = registry.execute(
+      "bash",
+      {
+        sessionId: "sess_1",
+        conversationId: "conv_1",
+        ownerAgentId: "agent_1",
+        cwd: "/tmp/work",
+        securityConfig: DEFAULT_CONFIG.security,
+        storage: handle.storage.db,
+      },
+      {
+        command: "lark-cli base +record-list --app-token app --table-id tbl",
+      },
+    );
+
+    await expect(failure).rejects.toMatchObject({
+      name: "ToolFailure",
+      kind: "recoverable_error",
+      details: {
+        code: "bash_lark_cli_blocked",
+        suggestedTools: ["lark_doc", "lark_base", "lark_task", "lark_calendar"],
+      },
+    } satisfies Partial<ToolFailure>);
+
+    const message = await failure.catch((error) => (error instanceof Error ? error.message : ""));
+    expect(message).toMatch(/Running `lark-cli` via the `bash` tool is blocked/i);
+    expect(message).toMatch(/`lark_doc`, `lark_base`, `lark_task`, `lark_calendar`/);
+    expect(executeSandboxedBashMock).not.toHaveBeenCalled();
+    expect(executeFullAccessSandboxedBashMock).not.toHaveBeenCalled();
+  });
+
+  test("blocks lark-cli calls in full_access mode before any approval-style execution path", async () => {
+    handle = await createTestDatabase(import.meta.url);
+    seedConversationAndAgentFixture(handle);
+
+    const registry = new ToolRegistry([createBashTool()]);
+
+    await expect(
+      registry.execute(
+        "bash",
+        {
+          sessionId: "sess_1",
+          conversationId: "conv_1",
+          ownerAgentId: "agent_1",
+          cwd: "/tmp/work",
+          securityConfig: DEFAULT_CONFIG.security,
+          storage: handle.storage.db,
+        },
+        {
+          command: "lark-cli base --help",
+          sandboxMode: "full_access",
+          justification: "Need to inspect CLI help output.",
+        },
+      ),
+    ).rejects.toMatchObject({
+      name: "ToolFailure",
+      kind: "recoverable_error",
+      details: {
+        code: "bash_lark_cli_blocked",
+      },
+    } satisfies Partial<ToolFailure>);
+
+    expect(executeSandboxedBashMock).not.toHaveBeenCalled();
+    expect(executeFullAccessSandboxedBashMock).not.toHaveBeenCalled();
+  });
 });
 
 function escapeXml(value: string): string {

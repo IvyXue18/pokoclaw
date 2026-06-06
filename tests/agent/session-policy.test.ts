@@ -63,6 +63,32 @@ describe("session policy", () => {
     ).toBe(false);
   });
 
+  test("allows handoff_to_agent only in main or sub chat sessions", () => {
+    expect(
+      isToolAllowedForSession({
+        purpose: "chat",
+        agentKind: "main",
+        toolName: "handoff_to_agent",
+      }),
+    ).toBe(true);
+
+    expect(
+      isToolAllowedForSession({
+        purpose: "chat",
+        agentKind: "sub",
+        toolName: "handoff_to_agent",
+      }),
+    ).toBe(true);
+
+    expect(
+      isToolAllowedForSession({
+        purpose: "task",
+        agentKind: "sub",
+        toolName: "handoff_to_agent",
+      }),
+    ).toBe(false);
+  });
+
   test("allows wait_task only in sub chat sessions", () => {
     expect(
       isToolAllowedForSession({

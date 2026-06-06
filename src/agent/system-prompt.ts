@@ -12,6 +12,7 @@ import {
   buildBashFullAccessSection,
   buildBootstrapSection,
   buildFutureRuntimeSections,
+  buildMainAgentCeoOfficeSection,
   buildMainAgentIdentitySection,
   buildMainAgentOperatingModelSection,
   buildMainAgentScheduledTasksSection,
@@ -86,6 +87,7 @@ function buildTaskAgentSystemPrompt(input: BuildAgentSystemPromptInput): string 
 function buildMainAgentSystemPrompt(input: BuildAgentSystemPromptInput): string {
   return joinSections([
     buildMainAgentIdentitySection(),
+    buildMainAgentCeoOfficeSection(),
     buildMainAgentOperatingModelSection(),
     buildMainAgentScheduledTasksSection(),
     buildMainAgentSubagentSection(),

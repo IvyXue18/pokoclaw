@@ -1,75 +1,75 @@
-# Feishu/Lark Setup Guide
+# 飞书/Lark 设置指南
 
-Use this guide when the user is onboarding Pokoclaw. Feishu/Lark is currently the only supported channel, so this setup is required before startup.
+在用户进行 Pokoclaw 入职（onboarding）时使用此指南。飞书/Lark 是目前唯一支持的渠道，因此在启动前必须完成此设置。
 
-## Phase 3C: Required Feishu/Lark setup
+## 阶段 3C：必要的飞书/Lark 设置
 
-This phase is independent from:
+此阶段独立于：
 
-- `docs/onboarding.md`, Phase 3A: OpenClaw import
-- `docs/onboarding.md`, Phase 3B: Clean setup
+- `docs/onboarding.md`，阶段 3A：OpenClaw 导入
+- `docs/onboarding.md`，阶段 3B：全新设置
 
-Both paths must still complete this phase before `pnpm start`.
+无论走哪条路径，在执行 `pnpm start` 之前都必须完成此阶段。
 
-## Product boundary
+## 产品边界
 
-Say this clearly before setup starts:
+在设置开始前，请明确说明以下几点：
 
-- current Feishu/Lark support is for one personal assistant
-- the user should connect a personal account, or another account fully under their personal control
-- a shared team account or shared bot account is not a normal setup target right now
-- strongly recommend creating a dedicated new bot for Pokoclaw instead of reusing one from another product
-- reusing an existing bot is error-prone because permissions, notification routing, and long-connection ownership can conflict in hard-to-debug ways
+- 目前飞书/Lark 仅支持作为个人助手使用。
+- 用户应连接个人账号，或另一个完全受其个人控制的账号。
+- 共享团队账号或共享机器人账号目前不是常规设置目标。
+- 强烈建议为 Pokoclaw 创建一个专用的新机器人，而不是复用其他产品的机器人。
+- 复用现有机器人容易出错，因为权限、通知路由和长连接归属权可能会以难以调试的方式发生冲突。
 
-## Current setup mode
+## 当前设置模式
 
-For normal onboarding:
+对于常规入职：
 
-- use long connection / WebSocket mode
-- do not use webhook mode as the default path
+- 使用长连接（WebSocket）模式。
+- 不要将 Webhook 模式作为默认路径。
 
-## Setup steps
+## 设置步骤
 
-### 3C-1. Decide whether to reuse the existing OpenClaw bot
+### 3C-1. 决定是否复用现有的 OpenClaw 机器人
 
-If the user's current OpenClaw already has Feishu/Lark configured:
+如果用户当前的 OpenClaw 已经配置了飞书/Lark：
 
-- do not silently copy that bot config into Pokoclaw
-- first ask whether they want to reuse the same bot or create a new one
-- strongly recommend creating a new dedicated bot or app for Pokoclaw
-- if they still want reuse, explain the concrete risk: one channel with two active backends can conflict or mix behavior
+- 不要静默地将该机器人配置复制到 Pokoclaw 中。
+- 首先询问他们是想复用同一个机器人还是创建一个新的。
+- 强烈建议为 Pokoclaw 创建一个新的专用机器人或应用。
+- 如果他们仍然坚持复用，请解释具体风险：一个渠道有两个活跃的后端可能会导致冲突或行为混乱。
 
-If the user explicitly chooses to reuse the same bot, make sure they understand the risk and do not present it as the default path.
+如果用户明确选择复用同一个机器人，请确保他们理解风险，并且不要将其作为默认路径。
 
-### 3C-2. Choose the correct platform
+### 3C-2. 选择正确的平台
 
-Use the matching developer console:
+使用对应的开发者控制台：
 
-- Feishu: <https://open.feishu.cn/app>
-- Lark: <https://open.larksuite.com/app>
+- 飞书：<https://open.feishu.cn/app>
+- Lark：<https://open.larksuite.com/app>
 
-If the user is unsure, ask whether they are using a China Feishu tenant or an international Lark tenant.
+如果用户不确定，请询问他们使用的是中国版飞书租户还是国际版 Lark 租户。
 
-### 3C-3. Create the app
+### 3C-3. 创建应用
 
-In the developer console:
+在开发者控制台中：
 
-1. Click **Create enterprise app**.
-2. Fill in the app name and description.
-3. Choose an app icon.
+1. 点击 **创建企业自建应用**。
+2. 填写应用名称和描述。
+3. 选择一个应用图标。
 
-### 3C-4. Collect credentials
+### 3C-4. 收集凭证
 
-From **Credentials & Basic Info**, collect:
+在 **凭证与基础信息** 中，收集：
 
 - **App ID**
 - **App Secret**
 
-Do not ask the user to paste the App Secret into chat by default.
+默认情况下不要要求用户将 App Secret 粘贴到聊天窗口中。
 
-### 3C-5. Configure permissions
+### 3C-5. 配置权限
 
-In **Permissions**, use **Batch import** and paste this permission set:
+在 **权限管理** 中，使用 **批量导入** 并粘贴以下权限集：
 
 ```json
 {
@@ -135,6 +135,7 @@ In **Permissions**, use **Batch import** and paste this permission set:
       "im:message:send_multi_depts",
       "im:message:send_multi_users",
       "im:message:send_sys_msg",
+      "im:message:send_user_msg",
       "im:message:update",
       "im:resource",
       "im:tag:read",
@@ -151,36 +152,47 @@ In **Permissions**, use **Batch import** and paste this permission set:
 }
 ```
 
-If the platform UI or permission names have changed, adapt carefully instead of pretending the old list is exact.
+如果平台 UI 或权限名称发生了变化，请仔细适配，而不是假定旧列表是完全准确的。
 
-### 3C-6. Enable bot capability
+### 3C-6. 启用机器人能力
 
-In **App Capability** > **Bot**:
+在 **应用能力** > **机器人** 中：
 
-1. Enable bot capability.
-2. Set the bot name.
+1. 启用机器人能力。
+2. 设置机器人名称。
 
-### 3C-7. Configure event subscription
+### 3C-7. 配置事件订阅
 
-In **Event Subscription**:
+在 **事件与回调** 的 **事件配置** 页签中：
 
-1. Choose **Use long connection to receive events**.
-2. Add `im.message.receive_v1`.
-3. If future document-comment workflows are needed, `drive.notice.comment_add_v1` can be added later.
+1. 选择 **使用长连接接收事件**。
+2. 添加 `im.message.receive_v1`（接收普通文本消息）。
+3. 如果未来需要文档评论工作流，可以稍后添加 `drive.notice.comment_add_v1`。
 
-Do not guide the user into webhook mode for normal onboarding.
+### 3C-7A. 配置卡片回调
 
-### 3C-8. Publish the app
+在 **事件与回调** 的 **回调配置** 页签中：
 
-1. Create a version in **Version Management & Release**.
-2. Submit for review and publish.
-3. Wait for approval if the tenant requires it.
+1. 选择 **使用长连接接收回调**。
+2. 添加 `card.action.trigger`（卡片回传交互）。
 
-### 3C-9. Configure Pokoclaw
+`card.action.trigger` 是必需项。缺少它时，用户点击卡片按钮通常会看到“请稍后重试 / code: 200340”，但后台不会真正执行对应动作。
 
-This is a required part of runnable onboarding, not an optional integration step.
+配置完成后，请在飞书/Lark 开发者后台保存配置，并完成当前版本发布，确保新增事件订阅已生效。
 
-Write `config.toml` like this:
+在常规入职过程中，不要引导用户进入 Webhook 模式。
+
+### 3C-8. 发布应用
+
+1. 在 **版本管理与发布** 中创建一个版本。
+2. 提交审核并发布。
+3. 如果租户需要审批，请等待审批通过。
+
+### 3C-9. 配置 Pokoclaw
+
+这是可运行入职过程的必要环节，而不是可选的集成步骤。
+
+像这样编写 `config.toml`：
 
 ```toml
 [channels.lark.installations.default]
@@ -190,28 +202,47 @@ appSecret_ref = "secret://channels/lark/default/appSecret"
 connectionMode = "websocket"
 ```
 
-Write `secrets.toml` like this:
+像这样编写 `secrets.toml`：
 
 ```toml
 [channels.lark.default]
-appSecret = "paste-your-feishu-or-lark-app-secret-here"
+appSecret = "在此处粘贴你的飞书或 Lark App Secret"
 ```
 
-Only write the real App Secret into a file if the user explicitly asks you to do that.
+只有在用户明确要求的情况下，才将真实的 App Secret 写入文件中。
 
-### 3C-10. Start Pokoclaw
+### 3C-10. 启动 Pokoclaw
 
-Run:
+执行：
 
 ```bash
 pnpm build
 pnpm start
 ```
 
-`pnpm build` is the repo and toolchain check. `pnpm start` is the real config and startup check.
+`pnpm build` 是仓库和工具链检查。`pnpm start` 是真实的配置和启动检查。
 
-Pokoclaw does not yet provide a built-in background service or automatic restart path in this setup flow, so `pnpm start` is the normal launch path.
+Pokoclaw 在此设置流程中尚未提供内置的后台服务或自动重启路径，因此 `pnpm start` 是常规的启动路径。
 
-### 3C-11. Return to normal onboarding
+### 3C-10A. 启用文档/多维表格/任务/日历工具（lark-cli）
 
-Once Pokoclaw has started successfully, continue with `docs/onboarding.md`, Phase 4: Validation and first run.
+如果你希望 Agent 直接读写飞书文档、多维表格（Base）、任务与日历，还需要在运行机器上完成 `lark-cli` 登录授权：
+
+```bash
+lark-cli auth login
+lark-cli auth status
+```
+
+检查点：
+
+- `tokenStatus` 不应是 `needs_refresh`。
+- scope 中应包含文档和 Base 相关权限（例如 `docs:*`、`docx:*`、`base:*`）。
+
+说明：
+
+- 这一步是本地运行时依赖，与 `config.toml` 里的机器人 `appId/appSecret` 是两套认证路径。
+- 如果 `lark-cli` 令牌过期，`lark_doc` / `lark_base` / `lark_task` / `lark_calendar` 工具会报错；先执行登录或刷新后再重试。
+
+### 3C-11. 返回常规入职流程
+
+一旦 Pokoclaw 成功启动，请继续阅读 `docs/onboarding.md`，阶段 4：验证与首次运行。

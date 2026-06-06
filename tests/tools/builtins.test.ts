@@ -14,12 +14,19 @@ describe("builtin tools", () => {
     expect(registry.has("ls")).toBe(true);
     expect(registry.has("list_dir")).toBe(true);
     expect(registry.has("grep")).toBe(true);
+    expect(registry.has("gbrain_search")).toBe(true);
+    expect(registry.has("gbrain_put")).toBe(true);
+    expect(registry.has("lark_doc")).toBe(true);
+    expect(registry.has("lark_base")).toBe(true);
+    expect(registry.has("lark_task")).toBe(true);
+    expect(registry.has("lark_calendar")).toBe(true);
     expect(registry.has("query_system_db")).toBe(true);
     expect(registry.has("get_runtime_status")).toBe(true);
     expect(registry.has("finish_task")).toBe(true);
     expect(registry.has("request_permissions")).toBe(true);
     expect(registry.has("review_permission_request")).toBe(true);
     expect(registry.has("create_subagent")).toBe(true);
+    expect(registry.has("handoff_to_agent")).toBe(true);
     expect(registry.has("schedule_task")).toBe(true);
     expect(registry.has("background_task")).toBe(true);
     expect(registry.has("wait_task")).toBe(true);
@@ -34,12 +41,19 @@ describe("builtin tools", () => {
       "ls",
       "list_dir",
       "grep",
+      "gbrain_search",
+      "gbrain_put",
+      "lark_doc",
+      "lark_base",
+      "lark_task",
+      "lark_calendar",
       "query_system_db",
       "get_runtime_status",
       "finish_task",
       "request_permissions",
       "review_permission_request",
       "create_subagent",
+      "handoff_to_agent",
       "schedule_task",
       "background_task",
       "wait_task",

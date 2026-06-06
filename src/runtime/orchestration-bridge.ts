@@ -18,6 +18,7 @@ type RuntimeOrchestrationTarget = Pick<
   | "submitSubagentCreationRequest"
   | "runCronJobNow"
   | "startBackgroundTask"
+  | "handoffToAgent"
   | "suppressBackgroundTaskCompletionNotice"
 >;
 
@@ -59,6 +60,18 @@ export class RuntimeOrchestrationBridge {
 
       logger.info("submitted background task through runtime bridge", {
         sourceSessionId: input.sourceSessionId,
+        taskRunId: result.taskRunId,
+        accepted: result.accepted,
+      });
+
+      return result;
+    },
+    handoffToAgent: async (input) => {
+      const result = await this.requireManager("handoffToAgent").handoffToAgent(input);
+
+      logger.info("submitted agent handoff through runtime bridge", {
+        sourceSessionId: input.sourceSessionId,
+        targetAgentId: result.targetAgentId,
         taskRunId: result.taskRunId,
         accepted: result.accepted,
       });

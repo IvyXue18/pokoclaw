@@ -7,8 +7,16 @@ import { createCreateSubagentTool } from "@/src/tools/create-subagent.js";
 import { createScheduleTaskTool } from "@/src/tools/cron.js";
 import { createEditTool } from "@/src/tools/edit.js";
 import { createFinishTaskTool } from "@/src/tools/finish-task.js";
+import { createGbrainPutTool, createGbrainTool } from "@/src/tools/gbrain.js";
 import { createGetRuntimeStatusTool } from "@/src/tools/get-runtime-status.js";
 import { createGrepTool } from "@/src/tools/grep.js";
+import { createHandoffToAgentTool } from "@/src/tools/handoff-to-agent.js";
+import {
+  createLarkBaseTool,
+  createLarkCalendarTool,
+  createLarkDocTool,
+  createLarkTaskTool,
+} from "@/src/tools/lark-cli.js";
 import { createListBackgroundTasksTool } from "@/src/tools/list-background-tasks.js";
 import { createListDirTool } from "@/src/tools/list-dir.js";
 import { createLsTool } from "@/src/tools/ls.js";
@@ -34,12 +42,19 @@ export function createBuiltinToolRegistry(
   registry.register(createLsTool());
   registry.register(createListDirTool());
   registry.register(createGrepTool());
+  registry.register(createGbrainTool());
+  registry.register(createGbrainPutTool());
+  registry.register(createLarkDocTool());
+  registry.register(createLarkBaseTool());
+  registry.register(createLarkTaskTool());
+  registry.register(createLarkCalendarTool());
   registry.register(createQuerySystemDbTool());
   registry.register(createGetRuntimeStatusTool());
   registry.register(createFinishTaskTool());
   registry.register(createRequestPermissionsTool());
   registry.register(createReviewPermissionRequestTool());
   registry.register(createCreateSubagentTool());
+  registry.register(createHandoffToAgentTool());
   registry.register(createScheduleTaskTool());
   registry.register(createBackgroundTaskTool());
   registry.register(createWaitTaskTool());

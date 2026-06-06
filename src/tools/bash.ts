@@ -78,6 +78,12 @@ export interface BashToolDetails {
 
 const FULL_ACCESS_JUSTIFICATION_PLACEHOLDER =
   "<one short sentence explaining why this exact command needs full access for the current user request>";
+const FIRST_CLASS_LARK_TOOL_NAMES = [
+  "lark_doc",
+  "lark_base",
+  "lark_task",
+  "lark_calendar",
+] as const;
 
 export function createBashTool() {
   return defineTool({
@@ -118,6 +124,12 @@ export function createBashTool() {
         parsedCommandSequence?.kind === "simple"
           ? (parsedCommandSequence.commands[0]?.argv ?? null)
           : normalizeBashCommandPrefix(args.command);
+      if (isBlockedLarkCliViaBash(normalizedCommandPrefix)) {
+        throw toolRecoverableError(buildLarkCliViaBashBlockedMessage(), {
+          code: "bash_lark_cli_blocked",
+          suggestedTools: [...FIRST_CLASS_LARK_TOOL_NAMES],
+        });
+      }
 
       const result =
         sandboxMode === "full_access"
@@ -431,6 +443,28 @@ function renderBashArgsJson(args: Partial<BashToolArgs>): string {
   }
 
   return JSON.stringify(ordered, null, 2);
+}
+
+function isBlockedLarkCliViaBash(commandPrefix: string[] | null): boolean {
+  if (commandPrefix == null || commandPrefix.length === 0) {
+    return false;
+  }
+  const command = commandPrefix[0]?.trim().toLowerCase();
+  if (command == null || command.length === 0) {
+    return false;
+  }
+  if (command === "lark-cli" || command === "lark-cli.exe" || command === "lark-cli.cmd") {
+    return true;
+  }
+  return command.endsWith("/lark-cli") || command.endsWith("\\lark-cli");
+}
+
+function buildLarkCliViaBashBlockedMessage(): string {
+  return [
+    "Running `lark-cli` via the `bash` tool is blocked in this runtime to avoid approval churn and keep Lark automation stable.",
+    "",
+    `Use first-class tools instead: ${FIRST_CLASS_LARK_TOOL_NAMES.map((tool) => `\`${tool}\``).join(", ")}.`,
+  ].join("\n");
 }
 
 function stripQuotedShellContent(command: string): string {

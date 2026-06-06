@@ -114,13 +114,18 @@ describe("lark card actions", () => {
     });
   });
 
-  test("routes approve subagent creation callbacks to orchestration handler", async () => {
-    const approve = vi.fn(async () => ({
-      outcome: "created" as const,
-      request: {} as never,
-      externalChatId: "chat_sub_1",
-      shareLink: "https://example.com/subagent-1",
-    }));
+  test("starts approve subagent creation callbacks in the background", async () => {
+    type ApproveResult = {
+      outcome: "created";
+      request: never;
+      externalChatId: string;
+      shareLink: string;
+    };
+    let resolveApprove = (_value: ApproveResult): void => {};
+    const approveCompletion = new Promise<ApproveResult>((resolve) => {
+      resolveApprove = resolve;
+    });
+    const approve = vi.fn(() => approveCompletion);
     const deny = vi.fn();
     const handler = createLarkCardActionHandler({
       installationId: "default",
@@ -151,10 +156,17 @@ describe("lark card actions", () => {
     expect(deny).not.toHaveBeenCalled();
     expect(result).toEqual({
       toast: {
-        type: "success",
-        content: "SubAgent 已创建",
+        type: "info",
+        content: "SubAgent 正在创建中",
       },
     });
+    resolveApprove({
+      outcome: "created",
+      request: {} as never,
+      externalChatId: "chat_sub_1",
+      shareLink: "https://example.com/subagent-1",
+    });
+    await approveCompletion;
   });
 
   test("routes deny subagent creation callbacks to orchestration handler", async () => {
@@ -205,7 +217,7 @@ describe("lark card actions", () => {
     });
   });
 
-  test("treats duplicate approve subagent creation callbacks as info instead of failure", async () => {
+  test("acks duplicate approve subagent creation callbacks without waiting for orchestration", async () => {
     const approve = vi.fn(async () => ({
       outcome: "already_created" as const,
       request: {} as never,
@@ -240,7 +252,7 @@ describe("lark card actions", () => {
     expect(result).toEqual({
       toast: {
         type: "info",
-        content: "SubAgent 已创建",
+        content: "SubAgent 正在创建中",
       },
     });
   });

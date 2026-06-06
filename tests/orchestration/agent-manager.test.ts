@@ -9,6 +9,7 @@ import type { SubmitMessageInput, SubmitMessageResult } from "@/src/runtime/ingr
 import { MessagesRepo } from "@/src/storage/repos/messages.repo.js";
 import { SessionsRepo } from "@/src/storage/repos/sessions.repo.js";
 import { SubagentCreationRequestsRepo } from "@/src/storage/repos/subagent-creation-requests.repo.js";
+import { parseAgentHandoffPayload } from "@/src/tasks/agent-handoff-payload.js";
 import {
   createTestDatabase,
   destroyTestDatabase,
@@ -17,7 +18,7 @@ import {
 
 function createStartedTaskRunResult(input: {
   sessionId: string;
-  scenario: "task";
+  scenario: SubmitMessageInput["scenario"];
   completionStatus?: "completed" | "blocked" | "failed";
   summary?: string;
   finalMessage?: string;
@@ -884,6 +885,273 @@ describe("AgentManager", () => {
         .listBySession("sess_main")
         .filter((message) => message.messageType === "background_task_completion");
       expect(hiddenNotices).toHaveLength(0);
+    });
+  });
+
+  test("resolves readable handoff target aliases without exact display-name matches", async () => {
+    await withHandle(async (handle) => {
+      seedFixture(handle);
+      handle.storage.sqlite.exec(`
+        UPDATE agents SET display_name = '面包🍞 CEO Office' WHERE id = 'agent_main';
+        UPDATE agents SET display_name = 'MediaClaw Growth PM' WHERE id = 'agent_sub';
+        INSERT INTO conversations (id, channel_instance_id, external_chat_id, kind, created_at, updated_at)
+        VALUES ('conv_content', 'ci_1', 'chat_content', 'group', '2026-03-25T00:00:00.000Z', '2026-03-25T00:00:01.000Z');
+        INSERT INTO conversation_branches (id, conversation_id, kind, branch_key, created_at, updated_at)
+        VALUES ('branch_content', 'conv_content', 'group_main', 'main', '2026-03-25T00:00:00.000Z', '2026-03-25T00:00:01.000Z');
+        INSERT INTO agents (id, conversation_id, main_agent_id, kind, display_name, status, created_at)
+        VALUES ('agent_content', 'conv_content', 'agent_main', 'sub', '个人品牌编辑｜公司叙事合伙人', 'active', '2026-03-25T00:00:00.000Z');
+        INSERT INTO sessions (id, conversation_id, branch_id, owner_agent_id, purpose, context_mode, status, compact_cursor, created_at, updated_at)
+        VALUES
+          ('sess_sub_chat', 'conv_sub', 'branch_sub', 'agent_sub', 'chat', 'isolated', 'active', 0, '2026-03-25T00:00:00.000Z', '2026-03-25T00:00:01.000Z'),
+          ('sess_content_chat', 'conv_content', 'branch_content', 'agent_content', 'chat', 'isolated', 'active', 0, '2026-03-25T00:00:00.000Z', '2026-03-25T00:00:01.000Z');
+      `);
+      const submitMessage = vi.fn(
+        async (input: SubmitMessageInput): Promise<SubmitMessageResult> =>
+          createStartedTaskRunResult({
+            sessionId: input.sessionId,
+            scenario: input.scenario,
+          }),
+      );
+      const manager = new AgentManager({
+        storage: handle.storage.db,
+        ingress: {
+          submitMessage,
+          submitApprovalDecision: vi.fn(() => false),
+        },
+      });
+
+      const contentStarted = await manager.handoffToAgent({
+        sourceSessionId: "sess_main",
+        targetAgent: "个人品牌编辑/公司叙事合伙人",
+        context: "用户要把选题交给内容角色。",
+        task: "判断选题角度。",
+        expectedOutput: "给出可执行的内容建议。",
+      });
+      const mainStarted = await manager.handoffToAgent({
+        sourceSessionId: "sess_sub_chat",
+        targetAgent: "面包",
+        context: "子 Agent 需要 CEO Office 综合判断。",
+        task: "综合当前结论。",
+        expectedOutput: "给出经营判断。",
+      });
+
+      expect(contentStarted).toMatchObject({
+        accepted: true,
+        targetAgentId: "agent_content",
+        targetAgentName: "个人品牌编辑｜公司叙事合伙人",
+      });
+      expect(mainStarted).toMatchObject({
+        accepted: true,
+        targetAgentId: "agent_main",
+        targetAgentName: "面包🍞 CEO Office",
+      });
+
+      await waitForCondition(() => {
+        const contentRun = manager.getTaskRunLiveState(contentStarted.taskRunId)?.taskRun;
+        const mainRun = manager.getTaskRunLiveState(mainStarted.taskRunId)?.taskRun;
+        return contentRun?.status === "completed" && mainRun?.status === "completed";
+      });
+    });
+  });
+
+  test("starts cross-agent handoffs and returns completion notices to the source CEO Office session", async () => {
+    await withHandle(async (handle) => {
+      seedFixture(handle);
+      handle.storage.sqlite.exec(`
+        UPDATE agents SET display_name = '面包 CEO Office' WHERE id = 'agent_main';
+        UPDATE agents SET display_name = 'MediaClaw Growth PM' WHERE id = 'agent_sub';
+        INSERT INTO sessions (id, conversation_id, branch_id, owner_agent_id, purpose, context_mode, status, compact_cursor, created_at, updated_at)
+        VALUES ('sess_sub_chat', 'conv_sub', 'branch_sub', 'agent_sub', 'chat', 'isolated', 'active', 0, '2026-03-25T00:00:00.000Z', '2026-03-25T00:00:01.000Z');
+      `);
+      const submitMessage = vi.fn(
+        async (input: SubmitMessageInput): Promise<SubmitMessageResult> => {
+          if (input.scenario === "chat") {
+            return createStartedTaskRunResult({
+              sessionId: input.sessionId,
+              scenario: "chat",
+            });
+          }
+          return createStartedTaskRunResult({
+            sessionId: input.sessionId,
+            scenario: "task",
+            summary: "建议进入下轮排期，但先收集更多证据。",
+            finalMessage: "建议进入下轮排期，但先收集更多证据。",
+          });
+        },
+      );
+      const manager = new AgentManager({
+        storage: handle.storage.db,
+        ingress: {
+          submitMessage,
+          submitApprovalDecision: vi.fn(() => false),
+        },
+      });
+
+      const started = await manager.handoffToAgent({
+        sourceSessionId: "sess_main",
+        targetAgent: "MediaClaw Growth PM",
+        context: "用户反馈：插件工作流不清晰。",
+        task: "评估这个反馈是否进入下一轮排期。",
+        expectedOutput: "给出做/延后/拒绝建议、原因、风险和下一步。",
+        source: "MediaClaw 用户反馈",
+      });
+
+      expect(started).toMatchObject({
+        accepted: true,
+        targetAgentId: "agent_sub",
+        targetAgentName: "MediaClaw Growth PM",
+        returnToSessionId: "sess_main",
+      });
+
+      await waitForCondition(() => {
+        const taskRun = manager.getTaskRunLiveState(started.taskRunId)?.taskRun;
+        return taskRun?.status === "completed";
+      });
+
+      const liveState = manager.getTaskRunLiveState(started.taskRunId);
+      expect(liveState?.taskRun).toMatchObject({
+        runType: "delegate",
+        ownerAgentId: "agent_sub",
+        conversationId: "conv_sub",
+        initiatorSessionId: "sess_main",
+      });
+      const payload = parseAgentHandoffPayload(liveState?.taskRun.inputJson);
+      expect(payload).toMatchObject({
+        targetAgentId: "agent_sub",
+        source: {
+          agentId: "agent_main",
+          sessionId: "sess_main",
+          project: "MediaClaw 用户反馈",
+        },
+        returnTo: {
+          sessionId: "sess_main",
+          label: "CEO Office / source session",
+        },
+      });
+
+      await waitForCondition(() =>
+        submitMessage.mock.calls.some(
+          ([input]) =>
+            input.sessionId === "sess_main" &&
+            input.messageType === "agent_handoff_completion" &&
+            input.visibility === "hidden_system" &&
+            input.scenario === "chat",
+        ),
+      );
+      const completionNoticeCall = submitMessage.mock.calls.find(
+        ([input]) => input.messageType === "agent_handoff_completion",
+      );
+      const content = completionNoticeCall?.[0].content ?? "";
+      expect(content).toContain('<system_event type="agent_handoff_completion">');
+      expect(content).toContain("target_agent_name: MediaClaw Growth PM");
+      expect(content).toContain("result_summary: 建议进入下轮排期，但先收集更多证据。");
+    });
+  });
+
+  test("batches handoff completions from the same source run before returning to CEO Office", async () => {
+    await withHandle(async (handle) => {
+      seedFixture(handle);
+      handle.storage.sqlite.exec(`
+        UPDATE agents SET display_name = '面包 CEO Office' WHERE id = 'agent_main';
+        UPDATE agents SET display_name = 'MediaClaw Growth PM' WHERE id = 'agent_sub';
+        INSERT INTO conversations (id, channel_instance_id, external_chat_id, kind, created_at, updated_at)
+        VALUES ('conv_sub_2', 'ci_1', 'chat_sub_2', 'group', '2026-03-25T00:00:00.000Z', '2026-03-25T00:00:01.000Z');
+        INSERT INTO conversation_branches (id, conversation_id, kind, branch_key, created_at, updated_at)
+        VALUES ('branch_sub_2', 'conv_sub_2', 'group_main', 'main', '2026-03-25T00:00:00.000Z', '2026-03-25T00:00:01.000Z');
+        INSERT INTO agents (id, conversation_id, main_agent_id, kind, display_name, status, created_at)
+        VALUES ('agent_sub_2', 'conv_sub_2', 'agent_main', 'sub', '信息官助手', 'active', '2026-03-25T00:00:00.000Z');
+        INSERT INTO sessions (id, conversation_id, branch_id, owner_agent_id, purpose, context_mode, status, compact_cursor, created_at, updated_at)
+        VALUES
+          ('sess_sub_chat', 'conv_sub', 'branch_sub', 'agent_sub', 'chat', 'isolated', 'active', 0, '2026-03-25T00:00:00.000Z', '2026-03-25T00:00:01.000Z'),
+          ('sess_sub_2_chat', 'conv_sub_2', 'branch_sub_2', 'agent_sub_2', 'chat', 'isolated', 'active', 0, '2026-03-25T00:00:00.000Z', '2026-03-25T00:00:01.000Z');
+      `);
+      const submitMessage = vi.fn(
+        async (input: SubmitMessageInput): Promise<SubmitMessageResult> => {
+          if (input.scenario === "chat") {
+            return createStartedTaskRunResult({
+              sessionId: input.sessionId,
+              scenario: "chat",
+            });
+          }
+          return createStartedTaskRunResult({
+            sessionId: input.sessionId,
+            scenario: "task",
+            summary: `done:${input.sessionId}`,
+            finalMessage: `done:${input.sessionId}`,
+          });
+        },
+      );
+      const manager = new AgentManager({
+        storage: handle.storage.db,
+        ingress: {
+          submitMessage,
+          submitApprovalDecision: vi.fn(() => false),
+        },
+      });
+
+      const first = await manager.handoffToAgent({
+        sourceSessionId: "sess_main",
+        sourceRunId: "run_main_batch",
+        targetAgent: "MediaClaw Growth PM",
+        context: "同一轮 CEO Office 调度。",
+        task: "评估产品侧影响。",
+        expectedOutput: "一句话结论。",
+      });
+      const second = await manager.handoffToAgent({
+        sourceSessionId: "sess_main",
+        sourceRunId: "run_main_batch",
+        targetAgent: "信息官助手",
+        context: "同一轮 CEO Office 调度。",
+        task: "评估外部情报影响。",
+        expectedOutput: "一句话结论。",
+      });
+
+      await waitForCondition(() => {
+        const firstRun = manager.getTaskRunLiveState(first.taskRunId)?.taskRun;
+        const secondRun = manager.getTaskRunLiveState(second.taskRunId)?.taskRun;
+        return firstRun?.status === "completed" && secondRun?.status === "completed";
+      });
+
+      expect(
+        submitMessage.mock.calls.some(
+          ([input]) => input.messageType === "agent_handoff_completion",
+        ),
+      ).toBe(false);
+
+      manager.emitRuntimeEvent({
+        type: "run_completed",
+        eventId: "evt_batch_source_completed",
+        sessionId: "sess_main",
+        conversationId: "conv_main",
+        branchId: "branch_main",
+        runId: "run_main_batch",
+        createdAt: "2026-03-25T00:01:00.000Z",
+        scenario: "chat",
+        modelId: "test-model",
+        appendedMessageIds: [],
+        toolExecutions: 2,
+        compactionRequested: false,
+      });
+
+      await waitForCondition(
+        () =>
+          submitMessage.mock.calls.filter(
+            ([input]) => input.messageType === "agent_handoff_completion",
+          ).length === 1,
+      );
+
+      const completionNoticeCall = submitMessage.mock.calls.find(
+        ([input]) => input.messageType === "agent_handoff_completion",
+      );
+      expect(completionNoticeCall?.[0]).toMatchObject({
+        sessionId: "sess_main",
+        scenario: "chat",
+        visibility: "hidden_system",
+      });
+      const content = completionNoticeCall?.[0].content ?? "";
+      expect(content).toContain('<system_event type="agent_handoff_completion_batch">');
+      expect(content).toContain("completion_count: 2");
+      expect(content).toContain("Do not reply once per handoff.");
     });
   });
 

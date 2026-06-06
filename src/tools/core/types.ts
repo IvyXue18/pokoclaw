@@ -24,6 +24,7 @@ export interface ToolResult<TDetails = unknown> {
 export interface ToolExecutionContext {
   sessionId: string;
   conversationId: string;
+  runId?: string;
   sessionPurpose?: string;
   ownerAgentId?: string | null;
   agentKind?: string | null;
@@ -94,6 +95,23 @@ export interface ToolRuntimeControl {
   }): Promise<{
     accepted: boolean;
     taskRunId: string;
+  }>;
+  handoffToAgent?(input: {
+    sourceSessionId: string;
+    sourceRunId?: string;
+    targetAgent: string;
+    context: string;
+    task: string;
+    expectedOutput: string;
+    source?: string;
+    returnTo?: string;
+  }): Promise<{
+    accepted: boolean;
+    taskRunId: string;
+    targetAgentId: string;
+    targetAgentName: string | null;
+    returnToSessionId: string;
+    returnToLabel: string;
   }>;
   suppressBackgroundTaskCompletionNotice?(input: { taskRunId: string }): void;
 }

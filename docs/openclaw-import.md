@@ -1,119 +1,119 @@
-# OpenClaw Import Guide for AI Setup Flows
+# OpenClaw 配置导入引导指南
 
-Use this document when the user already has OpenClaw config and wants to carry some or all of it into Pokoclaw.
+当用户已有 OpenClaw 配置并希望将其部分或全部导入 Pokoclaw 时，请使用本文档。
 
-## Goal
+## 目标
 
-Do not try to preserve every OpenClaw internal detail. The goal is to migrate the parts that are visible, high-confidence, and still useful in Pokoclaw.
+不要试图保留 OpenClaw 的每一个内部细节。目标是迁移那些可见的、高可信度的、且在 Pokoclaw 中仍然有用的部分。
 
-Read this together with:
+请结合以下文档阅读：
 
-- `docs/onboarding.md`, Phase 3A: OpenClaw import, for execution order
-- `docs/configuration.md` for the final Pokoclaw target shape
+- `docs/onboarding.md`，阶段 3A：OpenClaw 导入（了解执行顺序）
+- `docs/configuration.md`（了解最终的 Pokoclaw 目标结构）
 
-## What to inspect
+## 检查内容
 
-Check these artifacts first:
+首先检查这些产物：
 
 - `~/.openclaw/openclaw.json`
 - `~/.openclaw/.env`
 
-Legacy `.clawdbot` paths are best-effort only.
+Legacy `.clawdbot` 路径仅作为尽力而为的参考。
 
-Do not depend on source-code inference, OS keychains, or unusual secret backends as if they were a stable import path.
+不要依赖源代码推断、OS 钥匙串或不寻常的秘密后端，它们不能作为稳定的导入路径。
 
-## Workflow
+## 工作流
 
-### 1. Detect whether OpenClaw is configured
+### 1. 检测是否配置了 OpenClaw
 
-If no clear OpenClaw config artifacts are present, stop the import path and continue with clean Pokoclaw setup.
+如果没有清晰的 OpenClaw 配置产物，停止导入路径，继续进行全新的 Pokoclaw 设置。
 
-### 2. Summarize what looks importable
+### 2. 总结看起来可导入的内容
 
-Before changing Pokoclaw config, summarize the visible state at a high level:
+在修改 Pokoclaw 配置之前，在高层次上总结可见状态：
 
-- providers
-- models or provider/model mappings
-- channel presence
-- obvious credential patterns
+- 提供商
+- 模型或提供商/模型映射
+- 渠道存在情况
+- 明显的凭证模式
 
-### 3. Ask the user what to import
+### 3. 询问用户要导入什么
 
-Offer a clear choice:
+提供清晰的选择：
 
-- import all relevant config
-- import only a selected subset
-- skip import
+- 导入所有相关配置
+- 仅导入选定的子集
+- 跳过导入
 
-Do not assume that every OpenClaw provider or model should be copied into Pokoclaw.
+不要假定 OpenClaw 的每一个提供商或模型都应该复制到 Pokoclaw 中。
 
-### 4. Convert only the chosen pieces
+### 4. 仅转换选择的部分
 
-Translate the selected pieces into the Pokoclaw config model from `docs/configuration.md`.
+将选定的部分转换为 `docs/configuration.md` 中定义的 Pokoclaw 配置模型。
 
-Keep these rules:
+遵守以下规则：
 
-- preserve `env://...` refs when that path is clear and stable
-- generate placeholder `secrets.toml` entries when file-based secrets are needed
-- do not guess low-confidence secret resolution paths
-- produce understandable Pokoclaw config, not a 1:1 clone of OpenClaw internals
-- do not treat every imported model as equally suitable; if the visible model set is weak, say so clearly and recommend a stronger main model
-- best experience: GPT-5 or Claude Sonnet; acceptable floor: a strong mainstream model such as MiniMax 2.7 class
-- if the user expects web search or web fetch, import or add a Tavily provider during onboarding instead of leaving web tools unconfigured
+- 当 `env://...` 引用路径清晰且稳定时，予以保留。
+- 当需要基于文件的秘密时，生成占位符 `secrets.toml` 条目。
+- 不要猜测低可信度的秘密解析路径。
+- 生成易于理解的 Pokoclaw 配置，而不是 OpenClaw 内部结构的 1:1 克隆。
+- 不要将每一个导入的模型都视为同样适用；如果可见的模型集较弱，请明确说明并推荐一个更强大的主模型。
+- 最佳体验：GPT-5 或 Claude Sonnet；可接受的下限：强大的主流模型（如 MiniMax 2.7 系列）。
+- 如果用户需要网页搜索或网页获取，要在入职期间导入或添加 Tavily 提供商，而不要让网页工具处于未配置状态。
 
-### 5. Validate like a normal Pokoclaw setup
+### 5. 像正常的 Pokoclaw 设置一样进行验证
 
-After import:
+导入后：
 
-- check that providers, models, and scenarios line up
-- resolve unsupported or uncertain pieces with the user
-- complete `docs/feishu-lark-setup.md`, Phase 3C: Required Feishu/Lark setup, because channel config is still required for startup
-- finish with the normal onboarding validation flow
+- 检查提供商、模型和场景是否匹配。
+- 与用户沟通解决不支持或不确定的部分。
+- 完成 `docs/feishu-lark-setup.md`，“阶段 3C：必要的飞书/Lark 设置”，因为启动仍需渠道配置。
+- 完成正常的入职验证流程。
 
-## Confidence tiers
+## 置信度等级
 
-### High confidence
+### 高置信度
 
-These are good candidates for direct migration after user confirmation:
+在用户确认后，这些是可以直接迁移的良好候选对象：
 
-- provider definitions clearly visible in standard OpenClaw config files
-- model definitions or provider/model mappings that translate cleanly into Pokoclaw
-- obvious env-managed credentials that can stay env-managed
+- 标准 OpenClaw 配置文件中清晰可见的提供商定义。
+- 可以清晰转换为 Pokoclaw 的模型定义或提供商/模型映射。
+- 明显的通过环境变量管理的凭证，且可以保持这种管理方式。
 
-### Medium confidence
+### 中置信度
 
-These need a short explanation and explicit user confirmation:
+这些需要简短的解释和用户的显式确认：
 
-- many providers where the user probably only wants a subset
-- fields whose meaning does not map 1:1 into Pokoclaw
-- partial provider metadata that needs interpretation
+- 拥有多个提供商，而用户可能只需要其中一个子集。
+- 含义无法与 Pokoclaw 1:1 映射的字段。
+- 需要解释的部分提供商元数据。
 
-### Low confidence or unsupported
+### 低置信度或不支持
 
-Do not migrate these automatically by default:
+默认情况下不要自动迁移这些内容：
 
-- OS keychains or system-managed secret stores
-- file, exec, or other secret backends whose runtime resolution path is unclear
-- OAuth or auth-profile stores that do not map cleanly into current Pokoclaw support
-- anything that depends on source-code knowledge instead of visible user config
+- OS 钥匙串或系统管理的秘密存储。
+- 文件、exec 或其他运行时解析路径不明确的秘密后端。
+- 无法清晰映射到当前 Pokoclaw 支持范围的 OAuth 或认证配置文件存储。
+- 任何依赖源代码知识而非可见用户配置的内容。
 
-For these cases:
+对于这些情况：
 
-- do not guess
-- explain the limitation briefly
-- provide a clean manual Pokoclaw path instead
+- 不要猜测。
+- 简要解释限制。
+- 改为提供一个干净的手动 Pokoclaw 配置路径。
 
-## Feishu/Lark note
+## 关于飞书/Lark 的说明
 
-OpenClaw may contain Feishu-related config. If it does:
+OpenClaw 可能包含飞书相关的配置。如果是这样：
 
-- mention that it exists
-- do not force a full automatic Feishu/Lark migration
-- do not directly copy the existing OpenClaw Feishu/Lark bot config into Pokoclaw
-- first ask the user whether they want to reuse the same bot or create a new one
-- explain that reusing the same bot is risky because one channel with two active backends can conflict or mix behavior
-- recommend creating a new bot or app
-- use `docs/feishu-lark-setup.md`, Step 3C-1: Decide whether to reuse the existing OpenClaw bot, before the rest of the Feishu/Lark setup
-- remind the user that current Pokoclaw Feishu/Lark support is intended for one personal assistant, not a shared team bot
+- 提及它的存在。
+- 不要强制进行全自动的飞书/Lark 迁移。
+- 不要直接将现有的 OpenClaw 飞书/Lark 机器人配置复制到 Pokoclaw 中。
+- 首先询问用户是想复用同一个机器人还是创建一个新的。
+- 解释复用同一个机器人是有风险的，因为一个渠道有两个活跃的后端可能会导致冲突或行为混乱。
+- 推荐创建一个新的机器人或应用。
+- 在进行其余飞书/Lark 设置之前，先执行 `docs/feishu-lark-setup.md` 中的“步骤 3C-1：决定是否复用现有的 OpenClaw 机器人”。
+- 提醒用户，目前的 Pokoclaw 飞书/Lark 支持旨在作为个人助手使用，而非共享团队机器人。
 
-Even if OpenClaw import succeeds for LLM config, onboarding is not complete until `docs/feishu-lark-setup.md`, Phase 3C: Required Feishu/Lark setup, is complete.
+即使 LLM 配置的 OpenClaw 导入成功，在完成 `docs/feishu-lark-setup.md`（阶段 3C：必要的飞书/Lark 设置）之前，入职流程仍不算完成。

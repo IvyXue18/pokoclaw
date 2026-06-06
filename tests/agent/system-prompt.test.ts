@@ -6,6 +6,7 @@ import {
   buildApprovalReviewSection,
   buildBashFullAccessSection,
   buildBootstrapSection,
+  buildMainAgentCeoOfficeSection,
   buildMainAgentIdentitySection,
   buildMainAgentOperatingModelSection,
   buildMainAgentScheduledTasksSection,
@@ -34,6 +35,7 @@ describe("agent system prompt", () => {
 
     expect(prompt).toContain("You are Pokoclaw Main Agent");
     expect(prompt).toContain("friendly personal assistant");
+    expect(prompt).toContain("## CEO Office");
     expect(prompt).toContain("## Operating Model");
     expect(prompt).toContain("## Scheduled Tasks");
     expect(prompt).toContain("## SubAgent Creation");
@@ -192,6 +194,7 @@ describe("agent system prompt", () => {
       agentKind: "main",
     });
 
+    const ceoOfficeIndex = prompt.indexOf("## CEO Office");
     const operatingIndex = prompt.indexOf("## Operating Model");
     const scheduledTasksIndex = prompt.indexOf("## Scheduled Tasks");
     const subagentIndex = prompt.indexOf("## SubAgent Creation");
@@ -201,7 +204,9 @@ describe("agent system prompt", () => {
     const safetyIndex = prompt.indexOf("## Safety");
     const runtimeIndex = prompt.indexOf("## Workspace & Runtime");
 
+    expect(ceoOfficeIndex).toBeGreaterThanOrEqual(0);
     expect(operatingIndex).toBeGreaterThanOrEqual(0);
+    expect(operatingIndex).toBeGreaterThan(ceoOfficeIndex);
     expect(scheduledTasksIndex).toBeGreaterThan(operatingIndex);
     expect(subagentIndex).toBeGreaterThan(scheduledTasksIndex);
     expect(subagentIndex).toBeGreaterThan(operatingIndex);
@@ -332,6 +337,9 @@ describe("agent system prompt", () => {
     expect(prompt).toContain(
       'Example: `["npm"]` can fit `npm install`, `npm test`, or `npm run dev` in a Node project.',
     );
+    expect(prompt).toContain(
+      "For Feishu/Lark work, do not run `lark-cli` through `bash`; use `lark_doc`, `lark_base`, `lark_task`, or `lark_calendar` directly.",
+    );
     expect(prompt).toContain("Not suitable: `curl ... && bash ...`");
     expect(prompt).toContain("do not use unmanaged backgrounding like &, nohup, setsid, or disown");
     expect(prompt).toContain("Do not bypass approval or permission mechanisms.");
@@ -349,8 +357,12 @@ describe("agent system prompt", () => {
     expect(prompt).toContain("Many users read on phones with limited screen space");
     expect(prompt).toContain("If the user explicitly asks for a deep explanation");
     expect(prompt).toContain("You can and should handle casual conversation");
-    expect(prompt).toContain("Your unique role is to preserve continuity across the whole system");
+    expect(prompt).toContain(
+      "Your unique role is to preserve continuity across the whole company operating system",
+    );
     expect(prompt).toContain("It is fine to proactively attempt create_subagent");
+    expect(prompt).toContain("Use handoff_to_agent when an existing Agent should do");
+    expect(prompt).toContain("Treat handoff_to_agent completion notices as CEO Office inputs");
     expect(prompt).toContain(
       "if the user declines you should simply continue the conversation normally",
     );
@@ -406,6 +418,8 @@ describe("agent system prompt", () => {
     expect(prompt).toContain("more than about 1 hour of end-to-end work");
     expect(prompt).toContain("Those signals are only guidance");
     expect(prompt).toContain("casual conversation in the main chat");
+    expect(prompt).toContain("prefer handoff_to_agent over creating another Agent");
+    expect(prompt).toContain("CEO Office / source session");
     expect(prompt).toContain("Prefer the minimal call shape first");
     expect(prompt).toContain("initialExtraScopes");
     expect(prompt).toContain('{"kind":"fs.read","path":"/abs/path"}');
@@ -514,6 +528,8 @@ describe("agent system prompt", () => {
   test("current filled section builders remain non-empty", () => {
     expect(buildMainAgentIdentitySection()).not.toBe("");
     expect(buildMainAgentIdentitySection()).toContain("friendly personal assistant");
+    expect(buildMainAgentCeoOfficeSection()).not.toBe("");
+    expect(buildMainAgentCeoOfficeSection()).toContain("Client Delivery PM");
     expect(buildMainAgentOperatingModelSection()).not.toBe("");
     expect(buildMainAgentScheduledTasksSection()).not.toBe("");
     expect(buildMainAgentSubagentSection()).not.toBe("");

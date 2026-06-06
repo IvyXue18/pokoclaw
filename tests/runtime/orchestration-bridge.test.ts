@@ -258,6 +258,14 @@ describe("RuntimeOrchestrationBridge", () => {
           accepted: true,
           taskRunId: "task_bg_1",
         })),
+        handoffToAgent: vi.fn(async () => ({
+          accepted: true,
+          taskRunId: "task_handoff_1",
+          targetAgentId: "agent_sub",
+          targetAgentName: "SubAgent",
+          returnToSessionId: "sess_main",
+          returnToLabel: "CEO Office / source session",
+        })),
         suppressBackgroundTaskCompletionNotice: vi.fn(),
       },
     });
@@ -287,6 +295,14 @@ describe("RuntimeOrchestrationBridge", () => {
           cronJobId: "cron_sub_1",
         })),
         startBackgroundTask,
+        handoffToAgent: vi.fn(async () => ({
+          accepted: true,
+          taskRunId: "task_handoff_1",
+          targetAgentId: "agent_sub",
+          targetAgentName: "SubAgent",
+          returnToSessionId: "sess_main",
+          returnToLabel: "CEO Office / source session",
+        })),
         suppressBackgroundTaskCompletionNotice,
       },
     });
@@ -314,6 +330,57 @@ describe("RuntimeOrchestrationBridge", () => {
     });
     expect(suppressBackgroundTaskCompletionNotice).toHaveBeenCalledExactlyOnceWith({
       taskRunId: "task_bg_1",
+    });
+  });
+
+  test("forwards agent handoff requests to the attached manager", async () => {
+    const handoffToAgent = vi.fn(async () => ({
+      accepted: true,
+      taskRunId: "task_handoff_1",
+      targetAgentId: "agent_sub",
+      targetAgentName: "MediaClaw Growth PM",
+      returnToSessionId: "sess_main",
+      returnToLabel: "CEO Office / source session",
+    }));
+    const bridge = createRuntimeOrchestrationBridge({
+      manager: {
+        emitRuntimeEvent: vi.fn(),
+        submitSubagentCreationRequest: vi.fn(),
+        runCronJobNow: vi.fn(async () => ({
+          accepted: true,
+          cronJobId: "cron_sub_1",
+        })),
+        startBackgroundTask: vi.fn(async () => ({
+          accepted: true,
+          taskRunId: "task_bg_1",
+        })),
+        handoffToAgent,
+        suppressBackgroundTaskCompletionNotice: vi.fn(),
+      },
+    });
+
+    await expect(
+      bridge.runtimeControl.handoffToAgent?.({
+        sourceSessionId: "sess_main",
+        targetAgent: "MediaClaw Growth PM",
+        context: "User feedback arrived.",
+        task: "Assess the feedback.",
+        expectedOutput: "Return decision and risks.",
+      }),
+    ).resolves.toEqual({
+      accepted: true,
+      taskRunId: "task_handoff_1",
+      targetAgentId: "agent_sub",
+      targetAgentName: "MediaClaw Growth PM",
+      returnToSessionId: "sess_main",
+      returnToLabel: "CEO Office / source session",
+    });
+    expect(handoffToAgent).toHaveBeenCalledExactlyOnceWith({
+      sourceSessionId: "sess_main",
+      targetAgent: "MediaClaw Growth PM",
+      context: "User feedback arrived.",
+      task: "Assess the feedback.",
+      expectedOutput: "Return decision and risks.",
     });
   });
 });

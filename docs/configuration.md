@@ -1,41 +1,41 @@
-# Pokoclaw Configuration Guide for AI Setup Flows
+# Pokoclaw AI 配置引导指南
 
-Use this document when you are creating or validating Pokoclaw configuration during onboarding. Every setup path should end in valid config under `~/.pokoclaw/system/`.
+在入职过程中创建或验证 Pokoclaw 配置时使用本文档。每条设置路径最终都应在 `~/.pokoclaw/system/` 下生成有效的配置文件。
 
-## Files
+## 配置文件
 
-Treat these layers separately:
+请分别对待这些层级：
 
-- `~/.pokoclaw/system/config.toml`: normal, non-sensitive configuration
-- `~/.pokoclaw/system/secrets.toml`: sensitive values only
-- SQLite runtime state: runtime data, not part of normal onboarding file-writing
+- `~/.pokoclaw/system/config.toml`：常规、非敏感配置
+- `~/.pokoclaw/system/secrets.toml`：仅限敏感值
+- SQLite 运行时状态：运行时数据，不属于常规入职过程中的文件写入范畴
 
-Do not collapse these into one file.
+不要将这些内容合并到一个文件中。
 
-## Current channel requirement
+## 当前渠道要求
 
-Feishu/Lark is currently the only supported channel. A runnable onboarding setup should therefore include:
+飞书/Lark 是目前唯一支持的渠道。因此，一个可运行的入职设置应包含：
 
-- LLM provider and model config
-- Feishu/Lark channel config
+- LLM 提供商和模型配置
+- 飞书/Lark 渠道配置
 
-Do not treat channel setup as optional during onboarding.
+在入职过程中，不要将会话渠道设置视为可选。
 
-In the overall flow, channel setup is completed independently in `docs/feishu-lark-setup.md`, Phase 3C: Required Feishu/Lark setup.
+在整体流程中，渠道设置是独立完成的，详见 `docs/feishu-lark-setup.md`，阶段 3C：必要的飞书/Lark 设置。
 
-## Supported credential patterns
+## 支持的凭证模式
 
-### Direct non-secret config
+### 直接非敏感配置
 
-Keep ordinary provider metadata in `config.toml`, for example:
+将普通提供商元数据保留在 `config.toml` 中，例如：
 
-- API kind
-- base URL
-- model metadata
+- API 类型 (kind)
+- 基础 URL (base URL)
+- 模型元数据
 
-### `secret://...` refs
+### `secret://...` 引用
 
-Use `*_ref` fields when the value should come from `secrets.toml`.
+当值应来自 `secrets.toml` 时，使用 `*_ref` 字段。
 
 ```toml
 [providers.openrouter]
@@ -46,12 +46,12 @@ apiKey_ref = "secret://llm/openrouter/apiKey"
 
 ```toml
 [llm.openrouter]
-apiKey = "paste-your-openrouter-api-key-here"
+apiKey = "在此粘贴你的 OpenRouter API Key"
 ```
 
-### `env://VAR_NAME` refs
+### `env://VAR_NAME` 引用
 
-Use `*_ref` fields when the value should come from an environment variable.
+当值应来自环境变量时，使用 `*_ref` 字段。
 
 ```toml
 [providers.openrouter]
@@ -62,7 +62,7 @@ apiKey_ref = "env://OPENROUTER_API_KEY"
 
 ### `codex-local`
 
-Use `authSource = "codex-local"` only with `api = "openai-codex-responses"`.
+仅在 `api = "openai-codex-responses"` 时使用 `authSource = "codex-local"`。
 
 ```toml
 [providers.openai_codex]
@@ -70,30 +70,30 @@ api = "openai-codex-responses"
 authSource = "codex-local"
 ```
 
-Do not set `baseUrl` or `apiKey` on the same provider when using `codex-local`.
+在使用 `codex-local` 时，不要在同一个提供商上设置 `baseUrl` 或 `apiKey`。
 
-## Minimal runnable config
+## 最小可运行配置
 
-For first-run onboarding, write:
+对于首次运行入职，请编写：
 
-- at least one provider in `providers`
-- at least one `[[models.catalog]]` entry
-- all five lists in `[models.scenarios]`
-- Feishu/Lark channel config under `[channels.lark.installations.<id>]`
+- `providers` 中至少有一个提供商
+- 至少有一个 `[[models.catalog]]` 条目
+- `[models.scenarios]` 中的所有五个列表
+- `[channels.lark.installations.<id>]` 下的飞书/Lark 渠道配置
 
-The provider and model templates below cover the LLM side first. Complete the required channel separately in `docs/feishu-lark-setup.md`, Phase 3C: Required Feishu/Lark setup.
+下面的提供商和模型模板首先涵盖了 LLM 部分。所需的渠道部分请在 `docs/feishu-lark-setup.md`（阶段 3C：必要的飞书/Lark 设置）中单独完成。
 
-If the user wants web search or web fetch, also configure a Tavily provider plus `[tools.web.search]` and `[tools.web.fetch]`.
+如果用户需要网页搜索或网页获取功能，还需要配置 Tavily 提供商以及 `[tools.web.search]` 和 `[tools.web.fetch]`。
 
-## Project context files
+## 项目上下文文件
 
-Pokoclaw loads project guidance files for agent runs that have a workdir inside a git repository:
+Pokoclaw 会为工作目录位于 git 仓库内的智能体运行加载项目引导文件：
 
 - `<repo_root>/AGENTS.md`
 - `<repo_root>/CLAUDE.md`
-- `<workdir>/CLAUDE.md` when the workdir is nested below the repo root
+- 当工作目录嵌套在仓库根目录下时，加载 `<workdir>/CLAUDE.md`
 
-These files are injected into the model system prompt as project-specific context. The default maximum is 8192 bytes per file, with a truncation marker when a file is larger.
+这些文件会被注入到模型的系统提示词中，作为特定项目的上下文。默认最大限制为每个文件 8192 字节，如果文件超过此限制，则会显示截断标记。
 
 ```toml
 [project_context]
@@ -102,37 +102,37 @@ max_bytes = 8192
 files = ["AGENTS.md", "CLAUDE.md"]
 ```
 
-The five scenario keys are:
+五个场景 (scenario) 键为：
 
-- `chat`
-- `task`
-- `compaction`
-- `meditationBucket`
-- `meditationConsolidation`
+- `chat` (对话)
+- `task` (任务)
+- `compaction` (摘要/压缩)
+- `meditationBucket` (冥想分桶)
+- `meditationConsolidation` (冥想巩固)
 
-For onboarding, do not leave them blank.
+在入职配置中，不要让它们保持为空。
 
-Default mapping rule:
+默认映射规则：
 
-- if the user only has one model, use the same model in all five scenarios
-- if the user has two useful models, use the stronger model for `chat` and `task`, and the cheaper or smaller model for `compaction`, `meditationBucket`, and `meditationConsolidation`
+- 如果用户只有一个模型，则在所有五个场景中使用同一个模型。
+- 如果用户有两个实用的模型，则将更强大的模型用于 `chat` 和 `task`，将更便宜或更小的模型用于 `compaction`、`meditationBucket` 和 `meditationConsolidation`。
 
-## Model recommendation during onboarding
+## 入职过程中的模型推荐
 
-Say this clearly instead of treating all models as equal:
+请明确说明以下几点，而不是将所有模型一视同仁：
 
-- Best experience: GPT-5 or Claude Sonnet.
-- Acceptable floor: DeepSeek V4 Pro or a strong mainstream model such as MiniMax 2.7 class.
-- DeepSeek V4 Pro is a practical lower-bound recommendation, not the best-experience tier.
-- Weak models are a false economy for this product. They often do not actually save effort or tokens; they mostly create more retries, more steering, and more frustration.
+- 最佳体验：GPT-5 或 Claude Sonnet。
+- 可接受的下限：DeepSeek V4 Pro 或强大的主流模型（如 MiniMax 2.7 系列）。
+- DeepSeek V4 Pro 是一个实用的下限推荐，而非最佳体验层级。
+- 对于本项目来说，弱模型是一种虚假的节约。它们通常并不能真正节省精力或 Token；它们大多只会导致更多的重试、更多的引导和更多的挫败感。
 
-If importing or selecting models, steer the user toward a good main model for `chat` and `task`. Pokoclaw's workflow quality depends heavily on tool use, multi-step execution, and judgment under uncertainty, so poor models degrade the whole product, not just wording quality.
+在导入或选择模型时，引导用户为 `chat` 和 `task` 选择一个好的主模型。Pokoclaw 的工作流质量严重依赖于工具使用、多步执行以及在不确定性下的判断，因此劣质模型会降低整个产品的质量，而不仅仅是措辞质量。
 
-## Minimal templates
+## 最小模板
 
-### Template A: Codex local, one model everywhere
+### 模板 A：Codex 本地模式，全场景单一模型
 
-This matches the real `codex-local` pattern used in a working local setup for this repo.
+这匹配了此仓库在本地工作设置中使用的真实 `codex-local` 模式。
 
 ```toml
 [providers.openai_codex]
@@ -165,16 +165,16 @@ appSecret_ref = "secret://channels/lark/default/appSecret"
 connectionMode = "websocket"
 ```
 
-Matching `secrets.toml`:
+匹配的 `secrets.toml`：
 
 ```toml
 [channels.lark.default]
-appSecret = "paste-your-feishu-or-lark-app-secret-here"
+appSecret = "在此粘贴你的飞书或 Lark App Secret"
 ```
 
-### Template B: OpenRouter via environment variable
+### 模板 B：通过环境变量使用 OpenRouter
 
-Replace `upstreamId` with the OpenRouter model the user actually wants. The structure stays the same.
+将 `upstreamId` 替换为用户实际需要的 OpenRouter 模型。结构保持不变。
 
 ```toml
 [providers.openrouter]
@@ -207,16 +207,16 @@ appSecret_ref = "secret://channels/lark/default/appSecret"
 connectionMode = "websocket"
 ```
 
-Matching `secrets.toml`:
+匹配的 `secrets.toml`：
 
 ```toml
 [channels.lark.default]
-appSecret = "paste-your-feishu-or-lark-app-secret-here"
+appSecret = "在此粘贴你的飞书或 Lark App Secret"
 ```
 
-### Template C: DeepSeek V4 Pro direct provider
+### 模板 C：DeepSeek V4 Pro 直接提供商
 
-This is a direct DeepSeek setup using a secret reference. Replace the secret value in `secrets.toml`; do not put the API key in `config.toml`.
+这是使用秘密引用的直接 DeepSeek 设置。请替换 `secrets.toml` 中的秘密值；不要将 API key 放在 `config.toml` 中。
 
 ```toml
 [providers.deepseek]
@@ -249,27 +249,27 @@ appSecret_ref = "secret://channels/lark/default/appSecret"
 connectionMode = "websocket"
 ```
 
-Matching `secrets.toml`:
+匹配的 `secrets.toml`：
 
 ```toml
 [llm.deepseek]
-apiKey = "paste-your-deepseek-api-key-here"
+apiKey = "在此粘贴你的 DeepSeek API key"
 
 [channels.lark.default]
-appSecret = "paste-your-feishu-or-lark-app-secret-here"
+appSecret = "在此粘贴你的飞书或 Lark App Secret"
 ```
 
-### Template D: Tavily for web search and web fetch
+### 模板 D：使用 Tavily 进行网页搜索和网页获取
 
-Use this when the user wants Pokoclaw to search the web or fetch web pages during normal use.
+当用户希望 Pokoclaw 在正常使用期间能够搜索网页或获取网页内容时，请使用此模板。
 
-Tavily is the current practical path here. Tell the user it can be registered with a free account at `https://www.tavily.com/`, then help them get an API key and wire it through `env://...` or `secret://...`.
+Tavily 是目前最实用的路径。告诉用户可以在 `https://www.tavily.com/` 注册免费账号，然后帮助他们获取 API key 并通过 `env://...` 或 `secret://...` 进行关联。
 
-Explain the difference clearly:
+清晰地解释区别：
 
-- `web search` is for finding current information or locating relevant pages on the internet.
-- `web fetch` is for opening a specific page and reading its contents.
-- Example: use `web search` to find the latest official changelog for a tool, then use `web fetch` to read that changelog page and summarize the important changes.
+- `web search` (网页搜索) 用于寻找互联网上的最新信息或定位相关页面。
+- `web fetch` (网页获取) 用于打开特定页面并读取其内容。
+- 示例：使用 `web search` 查找某个工具最新的官方更新日志，然后使用 `web fetch` 读取该更新日志页面并总结重要变化。
 
 ```toml
 [providers.tavily]
@@ -285,7 +285,7 @@ enabled = true
 provider = "tavily"
 ```
 
-If the user prefers file-based secrets:
+如果用户更倾向于使用基于文件的秘密：
 
 ```toml
 [providers.tavily]
@@ -293,34 +293,34 @@ api = "tavily"
 apiKey_ref = "secret://tools/tavily/apiKey"
 ```
 
-Matching `secrets.toml`:
+匹配的 `secrets.toml`：
 
 ```toml
 [tools.tavily]
-apiKey = "paste-your-tavily-api-key-here"
+apiKey = "在此粘贴你的 Tavily API key"
 ```
 
-### Runtime approval modes
+### 运行时审批模式
 
-Pokoclaw normally asks before actions that need extra permission.
+Pokoclaw 通常会在执行需要额外权限的动作前进行询问。
 
-- **YOLO mode** is per owner agent. It can be toggled for one agent without changing global config. The current Lark command is `/yolo`.
-- **Autopilot mode** is global. It is configured in `config.toml` and applies at startup.
+- **YOLO 模式** 是针对每个所有者智能体的。可以为单个智能体开启，而无需更改全局配置。目前的飞书/Lark 命令是 `/yolo`。
+- **Autopilot (自动驾驶) 模式** 是全局的。它在 `config.toml` 中配置并在启动时生效。
 
-Both modes reduce approval prompts, but they do not bypass hard-deny policy or sandbox limits.
+这两种模式都会减少审批提示，但它们不会绕过硬拒绝政策或沙箱限制。
 
-To enable Autopilot:
+要启用 Autopilot：
 
 ```toml
 [runtime]
 autopilot = true
 ```
 
-Restart Pokoclaw after changing this value.
+更改此值后请重启 Pokoclaw。
 
-### If the user prefers file-based secrets
+### 如果用户倾向于使用基于文件的秘密
 
-Keep `config.toml` like this:
+保持 `config.toml` 如下：
 
 ```toml
 [providers.openrouter]
@@ -329,19 +329,19 @@ baseUrl = "https://openrouter.ai/api/v1"
 apiKey_ref = "secret://llm/openrouter/apiKey"
 ```
 
-And write this `secrets.toml` skeleton:
+并编写如下 `secrets.toml` 骨架：
 
 ```toml
 [llm.openrouter]
-apiKey = "paste-your-openrouter-api-key-here"
+apiKey = "在此粘贴你的 OpenRouter API key"
 
 [channels.lark.default]
-appSecret = "paste-your-feishu-or-lark-app-secret-here"
+appSecret = "在此粘贴你的飞书或 Lark App Secret"
 ```
 
-### If the user has a stronger model and a smaller model
+### 如果用户拥有一个较强模型和一个较小模型
 
-Once both model IDs already exist in `models.catalog`, this split is a good starting point:
+一旦 `models.catalog` 中已经存在两个模型 ID，这种分工是一个很好的起点：
 
 ```toml
 [models.scenarios]
@@ -352,30 +352,30 @@ meditationBucket = ["small-model"]
 meditationConsolidation = ["small-model"]
 ```
 
-## Secret-handling rule
+## 秘密处理规则
 
-This rule is mandatory during onboarding:
+此规则在入职过程中是强制性的：
 
-- do not ask the user to paste real secrets into chat by default
-- prefer `env://...` when the user already manages secrets through environment variables
-- otherwise generate a `secrets.toml` skeleton with placeholders
-- only write a real secret into a file if the user explicitly asks
+- 默认情况下，不要要求用户将真实秘密粘贴到聊天中。
+- 当用户已经通过环境变量管理秘密时，优先使用 `env://...`。
+- 否则，生成一个带有占位符的 `secrets.toml` 骨架。
+- 只有在用户明确要求的情况下，才将真实秘密写入文件中。
 
-## Common validation problems
+## 常见验证问题
 
-Check these first:
+请先检查以下各项：
 
-- missing `secret://...` target
-- missing `env://...` variable
-- both a concrete field and a matching `*_ref` field are present
-- `codex-local` is paired with the wrong `api`
-- a model references an unknown provider
-- a scenario references an unknown model ID
+- 缺少 `secret://...` 目标
+- 缺少 `env://...` 变量
+- 同时存在具体字段和匹配的 `*_ref` 字段
+- `codex-local` 与错误的 `api` 配对
+- 模型引用了未知的提供商
+- 场景引用了未知的模型 ID
 
-Do not declare onboarding complete until the config is understandable and runnable.
+在配置变为可理解且可运行之前，不要宣布入职完成。
 
-## How to use this with the other docs
+## 如何与其他文档配合使用
 
-- `docs/onboarding.md` tells you when to use this file.
-- `docs/openclaw-import.md` tells you what is safe to import from OpenClaw.
-- This file tells you what the final Pokoclaw config should look like.
+- `docs/onboarding.md` 会告诉你何时使用此文件。
+- `docs/openclaw-import.md` 会告诉你从 OpenClaw 导入什么是安全的。
+- 本文件告诉你最终的 Pokoclaw 配置应该是什样的。

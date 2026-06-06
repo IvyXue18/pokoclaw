@@ -19,6 +19,12 @@ Guidance for coding agents working in this repository.
 - If user-facing setup or usage changes, update the relevant repository docs in the same change when practical.
 - Keep explanations concrete and tied to actual code paths.
 
+## Lark Tooling Policy
+
+- For Feishu/Lark operations, prefer first-class tools (`lark_doc`, `lark_base`, `lark_task`, `lark_calendar`) instead of invoking `lark-cli` through bash.
+- Do not use bash `lark-cli ...` for routine Lark read/write workflows.
+- Only consider direct shell execution when no first-class Lark tool can satisfy the requirement.
+
 ## File And Git Safety
 
 - Never use destructive git commands such as `git reset --hard` or `git checkout --` unless explicitly requested and approved.
@@ -47,11 +53,27 @@ Guidance for coding agents working in this repository.
 - `pnpm test:integration` - integration tests
 - `pnpm preflight` - build + format + lint + test
 - `pnpm start` - run the app once
-- `pnpm dev` - run the app with watch mode
+- `pnpm dev` - watch mode for local debugging only; do not use as PM2 long-running command
 - `pnpm meditation:backtest -- --tick-at <iso> [--lookback-days N | --start-at <iso> --end-at <iso>] [--label name]` - run the normal meditation pipeline against a sandbox copy of the live DB/workspace for replay/backtest without mutating live meditation state
 - `pnpm meditation:episode-study -- --tick-at <iso> [--lookback-days N | --start-at <iso> --end-at <iso>] [--session-id <id>]... [--top-sessions N] [--label name]` - compare multiple candidate friction-episode extraction strategies against real historical session data and write reports under `.tmp/meditation-episode-study/`
 
 Prefer the narrowest relevant test command first. Run `pnpm preflight` for larger or user-facing changes.
+
+## 进程管理规则
+
+**禁止**重新安装 PM2，已经安装好了。
+**禁止**直接运行 `pnpm dev` 或 `npm run dev`。
+
+PM2 完整路径：`/Users/xueyangchun/Library/pnpm/pm2`
+
+常用命令：
+- 启动前必须先查状态，避免重复创建同名条目：`/Users/xueyangchun/Library/pnpm/pm2 status`
+- 如果已有 `pokoclaw` 条目，重启必须关闭自动重启，防止 crash loop 静默刷到上千次：`/Users/xueyangchun/Library/pnpm/pm2 restart pokoclaw --no-autorestart --update-env`
+- 只有在确认没有 `pokoclaw` 条目时才新建启动；新建也必须关闭自动重启，并提高 open-files 限制：`/Users/xueyangchun/Library/pnpm/pm2 start /bin/bash --name pokoclaw --no-autorestart -- -lc 'ulimit -n 4096 && cd /Users/xueyangchun/Desktop/Projects/pokoclaw && pnpm start'`
+- 修改 PM2 启动/重启策略后保存进程表：`/Users/xueyangchun/Library/pnpm/pm2 save`
+- 如果 PM2 内的 pokoclaw 持续 `getaddrinfo ENOTFOUND open.feishu.cn`，但提权环境下 `node` 能解析/访问飞书，说明 PM2 daemon 可能在错误网络上下文里；先 `pm2 save`，再短暂 `pm2 kill` + `pm2 resurrect` 恢复进程表。
+- 状态：`/Users/xueyangchun/Library/pnpm/pm2 status`
+- 日志：`/Users/xueyangchun/Library/pnpm/pm2 logs pokoclaw`
 
 ## Meditation Backtest
 

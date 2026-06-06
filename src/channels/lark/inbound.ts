@@ -972,9 +972,18 @@ export function createLarkCardActionHandler(input: {
 
       try {
         if (normalized.action === "approve_subagent_creation") {
-          const result = await input.subagentRequests.approve(normalized.requestId);
+          void input.subagentRequests.approve(normalized.requestId).catch((error: unknown) => {
+            logger.error("failed to complete lark subagent creation approval", {
+              installationId: input.installationId,
+              requestId: normalized.requestId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
           return {
-            toast: buildSubagentCreationActionToast(result),
+            toast: {
+              type: "info",
+              content: "SubAgent 正在创建中",
+            },
           };
         }
 
@@ -1198,7 +1207,7 @@ export function createLarkInboundRuntime(input: CreateLarkInboundRuntimeInput): 
           },
           "im.message.message_read_v1": () => {},
           "card.action.trigger": (data: unknown) => {
-            logger.debug("dispatching lark card action callback", {
+            logger.info("dispatching lark card action callback", {
               installationId: installation.installationId,
               payloadPreview: truncateLogText(
                 safeJson(data),
@@ -1275,17 +1284,50 @@ function patchWsClientForCardCallbacks(socket: Lark.WSClient): void {
   const original = candidate.handleEventData.bind(socket);
   candidate.handleEventData = (data: unknown) => {
     if (isRecord(data) && Array.isArray(data.headers)) {
-      const isCardPacket = data.headers.some(
-        (header) => isRecord(header) && header.key === "type" && header.value === "card",
+      const packetTypeHeader = data.headers.find(
+        (header) => isRecord(header) && typeof header.key === "string" && header.key === "type",
       );
+      const packetType =
+        packetTypeHeader != null &&
+        isRecord(packetTypeHeader) &&
+        typeof packetTypeHeader.value === "string"
+          ? packetTypeHeader.value
+          : null;
+      const isCardPacket = data.headers.some((header) => {
+        if (!isRecord(header)) {
+          return false;
+        }
+        if (header.key === "type" && header.value === "card") {
+          return true;
+        }
+        // Be tolerant of header-key variants from SDK/protocol upgrades.
+        return (
+          typeof header.value === "string" &&
+          header.value.toLowerCase() === "card" &&
+          typeof header.key === "string" &&
+          header.key.length > 0
+        );
+      });
+      if (packetType != null && packetType !== "event" && !isCardPacket) {
+        logger.info("received lark ws non-event packet", {
+          packetType,
+          payloadPreview: truncateLogText(safeJson(data), LARK_CARD_ACTION_LOG_PREVIEW_MAX_LENGTH),
+        });
+      }
       if (isCardPacket) {
-        logger.debug("received lark ws card callback packet", {
+        logger.info("received lark ws card callback packet", {
           payloadPreview: truncateLogText(safeJson(data), LARK_CARD_ACTION_LOG_PREVIEW_MAX_LENGTH),
         });
       }
 
       data.headers = data.headers.map((header) => {
-        if (isRecord(header) && header.key === "type" && header.value === "card") {
+        if (
+          isRecord(header) &&
+          typeof header.key === "string" &&
+          typeof header.value === "string" &&
+          header.key.length > 0 &&
+          header.value.toLowerCase() === "card"
+        ) {
           return {
             ...header,
             value: "event",
